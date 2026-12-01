@@ -474,6 +474,9 @@ export interface LedgerEntry {
   run_id: string;
   project_id: string;
   project_name: string;
+  app_name: string;
+  git_url: string;
+  branch: string;
   department: string;
   owner: string;
   dimension: string;

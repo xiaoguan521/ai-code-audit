@@ -593,6 +593,15 @@ class PlatformDB:
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE projects ADD COLUMN {col_name} {col_def}")
+            # 兼容已有数据库：为 audit_ledger 表补齐应用名、代码地址与分支字段
+            ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_ledger)").fetchall()}
+            for col_name, col_def in (
+                ("app_name", "TEXT NOT NULL DEFAULT ''"),
+                ("git_url", "TEXT NOT NULL DEFAULT ''"),
+                ("branch", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in ledger_cols:
+                    conn.execute(f"ALTER TABLE audit_ledger ADD COLUMN {col_name} {col_def}")
 
     @staticmethod
     def _public_user(row: sqlite3.Row | None) -> dict | None:
@@ -1913,13 +1922,23 @@ class PlatformDB:
 
     @staticmethod
     def _row_to_ledger(row: sqlite3.Row) -> dict:
+        keys = set(row.keys())
+        pname = row["project_name"] or row["project_id"]
+        git_url = (row["git_url"] or "") if "git_url" in keys else ""
+        branch = (row["branch"] or "") if "branch" in keys else ""
+        app_name = (row["app_name"] or "") if "app_name" in keys else ""
+        if not app_name:
+            app_name = derive_app_name(pname, git_url, row["project_id"])
         return {
             "id": int(row["id"]),
             "batch_key": row["batch_key"],
             "run_date": row["run_date"],
             "run_id": row["run_id"],
             "project_id": row["project_id"],
-            "project_name": row["project_name"] or row["project_id"],
+            "project_name": pname,
+            "app_name": app_name,
+            "git_url": git_url,
+            "branch": branch,
             "department": row["department"] or "",
             "owner": row["owner"] or "",
             "dimension": row["dimension"] or "",
@@ -1961,6 +1980,9 @@ class PlatformDB:
                     (run_date, run_id, pid, fp),
                 ).fetchone()
                 pname = str(item.get("project_name") or pid)[:200]
+                git_url = str(item.get("git_url") or "")[:500]
+                branch = str(item.get("branch") or "")[:120]
+                app_name = str(item.get("app_name") or derive_app_name(pname, git_url, pid))[:160]
                 dept = str(item.get("department") or "")[:120]
                 owner = str(item.get("owner") or "")[:120]
                 dim = str(item.get("dimension") or "")[:60]
@@ -1976,13 +1998,20 @@ class PlatformDB:
                     conn.execute(
                         """
                         UPDATE audit_ledger
-                        SET project_name = ?, department = ?, owner = ?,
+                        SET project_name = ?,
+                            app_name = CASE WHEN ? != '' THEN ? ELSE app_name END,
+                            git_url = CASE WHEN ? != '' THEN ? ELSE git_url END,
+                            branch = CASE WHEN ? != '' THEN ? ELSE branch END,
+                            department = ?, owner = ?,
                             dimension = CASE WHEN ? != '' THEN ? ELSE dimension END,
                             item_name = CASE WHEN ? != '' THEN ? ELSE item_name END,
                             detail = CASE WHEN detail = '' THEN ? ELSE detail END
                         WHERE id = ?
                         """,
-                        (pname, dept, owner, dim, dim, item_name, item_name, detail, int(existing["id"])),
+                        (
+                            pname, app_name, app_name, git_url, git_url, branch, branch,
+                            dept, owner, dim, dim, item_name, item_name, detail, int(existing["id"]),
+                        ),
                     )
                     updated += 1
                     continue
@@ -2033,14 +2062,16 @@ class PlatformDB:
                 conn.execute(
                     """
                     INSERT INTO audit_ledger (
-                        batch_key, run_date, run_id, project_id, project_name, department, owner,
+                        batch_key, run_date, run_id, project_id, project_name, app_name, git_url, branch,
+                        department, owner,
                         dimension, item_id, item_name, level, issue_id, title, detail, fingerprint,
                         need_fix, planned_due_date, is_fixed, actual_fix_date, remark,
                         updated_by, updated_at, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
                     """,
                     (
-                        batch_key, run_date, run_id, pid, pname, dept, owner,
+                        batch_key, run_date, run_id, pid, pname, app_name, git_url, branch,
+                        dept, owner,
                         dim, item_id, item_name, level, issue_id, title, detail, fp,
                         need_fix, planned_due, is_fixed, actual_fix, remark,
                         now, now,
@@ -2086,8 +2117,8 @@ class PlatformDB:
             params.append(lv)
         if project:
             like_p = f"%{project.strip()}%"
-            clauses.append("(project_id = ? OR project_name LIKE ? OR project_id LIKE ?)")
-            params.extend([project.strip(), like_p, like_p])
+            clauses.append("(project_id = ? OR project_name LIKE ? OR app_name LIKE ? OR project_id LIKE ?)")
+            params.extend([project.strip(), like_p, like_p, like_p])
         if dimension:
             clauses.append("dimension = ?")
             params.append(dimension.strip())
@@ -2097,8 +2128,8 @@ class PlatformDB:
             params.extend([item.strip(), like_it, like_it])
         if q:
             like_q = f"%{q.strip()}%"
-            clauses.append("(detail LIKE ? OR title LIKE ? OR remark LIKE ? OR owner LIKE ?)")
-            params.extend([like_q, like_q, like_q, like_q])
+            clauses.append("(detail LIKE ? OR title LIKE ? OR remark LIKE ? OR owner LIKE ? OR app_name LIKE ? OR git_url LIKE ? OR branch LIKE ?)")
+            params.extend([like_q, like_q, like_q, like_q, like_q, like_q, like_q])
         if planned_from:
             clauses.append("planned_due_date != '' AND planned_due_date >= ?")
             params.append(planned_from.strip()[:10])
@@ -2231,6 +2262,27 @@ class PlatformDB:
             conn.execute(f"UPDATE audit_ledger SET {', '.join(sets)} WHERE id = ?", params)
             row = conn.execute("SELECT * FROM audit_ledger WHERE id = ?", (int(entry_id),)).fetchone()
             return self._row_to_ledger(row) if row else None
+
+
+def derive_app_name(project_name: str, git_url: str = "", project_id: str = "") -> str:
+    """从「项目名 / 应用名」或仓库地址推导应用名，便于研发人员一眼定位具体代码仓库。"""
+    pname = str(project_name or "").strip()
+    if "/" in pname:
+        right = pname.rsplit("/", 1)[1].strip()
+        if right:
+            return right
+    url = str(git_url or "").strip().rstrip("/")
+    if url:
+        try:
+            path_part = url.split(":", 1)[1] if (url.startswith("git@") and ":" in url) else urllib.parse.urlparse(url).path
+            segs = [urllib.parse.unquote(s).strip() for s in path_part.split("/") if s.strip()]
+            if segs:
+                last = re.sub(r"\.git$", "", segs[-1], flags=re.IGNORECASE)
+                if last:
+                    return last
+        except Exception:
+            pass
+    return str(project_id or pname).strip()
 
 
 def calc_planned_due_date(base_date_str: str, level: str) -> str:

@@ -10,6 +10,7 @@ import {
   Download,
   Edit3,
   FileSpreadsheet,
+  GitBranch,
   RefreshCw,
   RotateCcw,
   Save,
@@ -402,10 +403,10 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
 
           <input
             list="ledger-project-list"
-            placeholder="项目名称 / ID"
+            placeholder="项目名称 / 应用 / ID"
             value={project}
             onChange={(e) => setProject(e.target.value)}
-            style={{ width: 170 }}
+            style={{ width: 175 }}
           />
           <datalist id="ledger-project-list">
             {opts.projects.map((p) => (
@@ -438,10 +439,10 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
           </datalist>
 
           <input
-            placeholder="模糊查询问题明细 / 负责人 / 备注…"
+            placeholder="模糊查询问题明细 / 应用 / 代码地址 / 分支 / 负责人 / 备注…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            style={{ minWidth: 210, flex: "1 1 210px", maxWidth: 320 }}
+            style={{ minWidth: 220, flex: "1 1 220px", maxWidth: 340 }}
           />
         </div>
 
@@ -483,16 +484,19 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
           )}
         </div>
 
-        {/* 13 列标准台账表 */}
+        {/* 16 列标准台账表（含应用、代码地址、分支） */}
         <div className="table-wrap">
           <table>
             <thead>
               <tr>
                 <th className="num" style={{ width: 48 }}>序号</th>
-                <th style={{ minWidth: 150 }}>检查批次号</th>
+                <th style={{ minWidth: 145 }}>检查批次号</th>
                 <th style={{ minWidth: 155 }}>项目名称</th>
+                <th style={{ minWidth: 120 }}>应用</th>
+                <th style={{ minWidth: 200 }}>代码地址</th>
+                <th style={{ minWidth: 90 }}>分支</th>
                 <th style={{ minWidth: 80 }}>负责人</th>
-                <th style={{ minWidth: 92 }}>质量八性</th>
+                <th style={{ minWidth: 90 }}>质量八性</th>
                 <th style={{ minWidth: 130 }}>检查项</th>
                 <th style={{ width: 72 }}>问题等级</th>
                 <th style={{ minWidth: 260 }}>问题明细</th>
@@ -527,6 +531,36 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                         {it.project_name}
                       </div>
                       <div className="muted" style={{ fontSize: 11.5 }}>{it.department || it.project_id}</div>
+                    </td>
+                    <td style={{ fontWeight: 500 }}>
+                      {it.app_name || <span className="muted">—</span>}
+                    </td>
+                    <td style={{ maxWidth: 230 }}>
+                      {it.git_url ? (
+                        <div
+                          title={it.git_url}
+                          style={{
+                            fontSize: 12,
+                            maxWidth: 215,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {it.git_url}
+                        </div>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </td>
+                    <td>
+                      {it.branch ? (
+                        <span className="muted" style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 12 }}>
+                          <GitBranch size={11} /> {it.branch}
+                        </span>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
                     </td>
                     <td>{it.owner || "—"}</td>
                     <td>{it.dimension || "—"}</td>
@@ -612,7 +646,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
               })}
               {pagedItems.length === 0 && (
                 <tr>
-                  <td colSpan={14} className="muted" style={{ textAlign: "center", padding: 28 }}>
+                  <td colSpan={17} className="muted" style={{ textAlign: "center", padding: 28 }}>
                     {loading ? "正在加载台账记录…" : "暂无符合条件的台账记录"}
                   </td>
                 </tr>
@@ -710,6 +744,12 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                 <div>
                   <b>{editTarget.level}</b> · {editTarget.dimension} · {editTarget.item_id} {editTarget.item_name}
                 </div>
+                {(editTarget.app_name || editTarget.git_url || editTarget.branch) && (
+                  <div className="muted" style={{ fontSize: 11.5, marginTop: 3, wordBreak: "break-all" }}>
+                    应用：{editTarget.app_name || "—"} · 分支：{editTarget.branch || "—"}
+                    {editTarget.git_url ? ` · 地址：${editTarget.git_url}` : ""}
+                  </div>
+                )}
                 <div className="muted" style={{ marginTop: 4 }}>
                   {editTarget.detail}
                 </div>

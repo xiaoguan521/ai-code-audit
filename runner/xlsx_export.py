@@ -94,6 +94,8 @@ def build_xlsx_bytes(
     sheet_rows.append(f'<row r="1" ht="24" customHeight="1">{"".join(h_cells)}</row>')
 
     # Data rows
+    center_headers = {"序号", "分支", "问题等级", "是否需整改", "整改计划完成时间", "是否整改完成", "整改实际完成时间"}
+    center_cols = {idx for idx, h in enumerate(headers, 1) if str(h).strip() in center_headers}
     for r_idx, row in enumerate(rows, 2):
         cells_xml = []
         for c_idx in range(1, ncols + 1):
@@ -102,7 +104,7 @@ def build_xlsx_bytes(
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 cells_xml.append(f'<c r="{ref}" s="2"><v>{val}</v></c>')
             else:
-                style_id = "2" if c_idx in (1, 7, 9, 10, 11, 12) else "0"
+                style_id = "2" if c_idx in center_cols else "0"
                 cells_xml.append(
                     f'<c r="{ref}" t="inlineStr" s="{style_id}"><is><t>{_sanitize_xml_text(val)}</t></is></c>'
                 )

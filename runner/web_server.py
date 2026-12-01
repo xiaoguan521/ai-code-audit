@@ -2750,6 +2750,9 @@ LEDGER_HEADERS: list[str] = [
     "序号",
     "检查批次号",
     "项目名称",
+    "应用",
+    "代码地址",
+    "分支",
     "负责人",
     "质量八性",
     "检查项",
@@ -2761,7 +2764,7 @@ LEDGER_HEADERS: list[str] = [
     "整改实际完成时间",
     "备注",
 ]
-LEDGER_COL_WIDTHS: list[float] = [8, 26, 26, 12, 13, 22, 10, 52, 12, 16, 13, 16, 28]
+LEDGER_COL_WIDTHS: list[float] = [8, 25, 24, 18, 38, 13, 12, 13, 22, 10, 52, 12, 16, 13, 16, 28]
 
 
 def _sync_runs_to_ledger(
@@ -2809,6 +2812,9 @@ def _sync_runs_to_ledger(
                 continue
             meta = catalog.get(pid, {})
             pname = str(meta.get("project_name") or rec.get("project_name") or pid)
+            git_url = str(meta.get("git_url") or rec.get("git_url") or "")
+            branch = str(meta.get("branch") or rec.get("branch") or "")
+            app_name = platform_db.derive_app_name(pname, git_url, pid)
             dept = str(meta.get("department") or rec.get("department") or "")
             owner = str(meta.get("owner") or rec.get("owner") or "")
             proj_weights, weights_key = _project_weights(meta, checklist)
@@ -2834,6 +2840,9 @@ def _sync_runs_to_ledger(
                 entries.append({
                     "project_id": pid,
                     "project_name": pname,
+                    "app_name": app_name,
+                    "git_url": git_url,
+                    "branch": branch,
                     "department": dept,
                     "owner": owner,
                     "dimension": dim_name,
@@ -2878,6 +2887,28 @@ def _ledger_filter_kwargs(qs: dict[str, list[str]], allowed_pids: set[str] | Non
     }
 
 
+def _enrich_ledger_repo_fields(items: list[dict], projects_csv: Path | None,
+                               db: platform_db.PlatformDB | None) -> list[dict]:
+    """为历史已同步的台账记录按最新项目清册补齐应用名、代码地址与分支（避免旧数据为空）。"""
+    catalog = {p["project_id"]: p for p in _load_catalog(projects_csv, db=db)}
+    out: list[dict] = []
+    for it in items:
+        row = dict(it)
+        meta = catalog.get(str(row.get("project_id") or ""), {})
+        if not row.get("git_url") and meta.get("git_url"):
+            row["git_url"] = str(meta["git_url"])
+        if not row.get("branch") and meta.get("branch"):
+            row["branch"] = str(meta["branch"])
+        if not row.get("app_name"):
+            row["app_name"] = platform_db.derive_app_name(
+                str(row.get("project_name") or ""),
+                str(row.get("git_url") or ""),
+                str(row.get("project_id") or ""),
+            )
+        out.append(row)
+    return out
+
+
 def _ledger_rows_for_export(items: list[dict]) -> list[list[object]]:
     out: list[list[object]] = []
     for idx, it in enumerate(items, 1):
@@ -2886,6 +2917,9 @@ def _ledger_rows_for_export(items: list[dict]) -> list[list[object]]:
             idx,
             it.get("batch_key", ""),
             it.get("project_name", ""),
+            it.get("app_name", ""),
+            it.get("git_url", ""),
+            it.get("branch", ""),
             it.get("owner", ""),
             it.get("dimension", ""),
             item_label,
@@ -3481,7 +3515,9 @@ class AuditHandler(BaseHTTPRequestHandler):
         if path == "/api/ledger/export":
             qs = urllib.parse.parse_qs(parsed.query)
             _sync_runs_to_ledger(output_dir, checklist, effective_csv, db, force=False)
-            items = db.list_ledger_entries(**_ledger_filter_kwargs(qs, allowed_pids))
+            items = _enrich_ledger_repo_fields(
+                db.list_ledger_entries(**_ledger_filter_kwargs(qs, allowed_pids)), effective_csv, db
+            )
             rows = _ledger_rows_for_export(items)
             fmt = (qs.get("format", ["xlsx"])[0] or "xlsx").strip().lower()
             today_str = dt.date.today().isoformat()
@@ -3512,7 +3548,9 @@ class AuditHandler(BaseHTTPRequestHandler):
         if path == "/api/ledger":
             qs = urllib.parse.parse_qs(parsed.query)
             _sync_runs_to_ledger(output_dir, checklist, effective_csv, db, force=False)
-            items = db.list_ledger_entries(**_ledger_filter_kwargs(qs, allowed_pids))
+            items = _enrich_ledger_repo_fields(
+                db.list_ledger_entries(**_ledger_filter_kwargs(qs, allowed_pids)), effective_csv, db
+            )
             today_str = dt.date.today().isoformat()
             summary = {
                 "total": len(items),

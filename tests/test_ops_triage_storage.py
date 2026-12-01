@@ -749,6 +749,9 @@ class OpsTriageStorageTests(unittest.TestCase):
         self.assertEqual(len(led["items"]), 2)
         p0_row = next(x for x in led["items"] if x["level"] == "P0")
         self.assertEqual(p0_row["dimension"], "稳定性")  # 4.1 属于维度 4 稳定性
+        self.assertEqual(p0_row["app_name"], "a")
+        self.assertEqual(p0_row["git_url"], "https://git.example.com/a.git")
+        self.assertEqual(p0_row["branch"], "main")
         # 同指纹问题首次出现在 2025-01-01，继承其原始 5 工作日时限（2025-01-08），防止重扫不断推迟截止日
         self.assertEqual(p0_row["planned_due_date"], platform_db.calc_planned_due_date("2025-01-01", "P0"))
         self.assertEqual(p0_row["need_fix"], "是")
@@ -783,11 +786,12 @@ class OpsTriageStorageTests(unittest.TestCase):
         with _zipfile.ZipFile(_io.BytesIO(xlsx_raw)) as xz:
             sheet_xml = xz.read("xl/worksheets/sheet1.xml").decode("utf-8")
             for header in (
-                "序号", "检查批次号", "项目名称", "负责人", "质量八性", "检查项",
+                "序号", "检查批次号", "项目名称", "应用", "代码地址", "分支", "负责人", "质量八性", "检查项",
                 "问题等级", "问题明细", "是否需整改", "整改计划完成时间",
                 "是否整改完成", "整改实际完成时间", "备注",
             ):
                 self.assertIn(header, sheet_xml)
+            self.assertIn("https://git.example.com/a.git", sheet_xml)
             self.assertIn("已补充鉴权注解并通过复测", sheet_xml)
 
 
