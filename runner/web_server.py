@@ -74,14 +74,17 @@ ACTIVE_PROJECT_SEEN: dict[str, float] = {}
 ACTIVE_SEEN_LOCK = threading.Lock()
 
 
-def _default_schedule() -> dict:
+def _default_schedule(plan_id: str = "default", name: str = "默认定时计划") -> dict:
     return {
+        "id": plan_id,
+        "name": name,
         "enabled": False,
         "time": "02:00",
         "weekdays": [1, 2, 3, 4, 5, 6, 7],
         "fast": True,
         "resume": True,
         "force_full": False,
+        "departments": [],
         "only": [],
         "last_triggered_slot": None,
         "last_triggered_at": None,
@@ -94,19 +97,61 @@ def _schedule_file(output_dir: Path) -> Path:
     return output_dir / "state" / "schedule.json"
 
 
-def _load_schedule(output_dir: Path) -> dict:
-    base = _default_schedule()
-    raw = _read_json(_schedule_file(output_dir))
+def _normalize_plan(raw: dict, fallback_id: str = "default", fallback_name: str = "默认定时计划") -> dict:
+    base = _default_schedule(plan_id=fallback_id, name=fallback_name)
     if isinstance(raw, dict):
-        base.update({k: v for k, v in raw.items() if k in base})
+        for k in base:
+            if k in raw:
+                base[k] = raw[k]
+    pid = str(base.get("id") or fallback_id).strip()
+    if not _is_safe_segment(pid):
+        pid = fallback_id
+    base["id"] = pid
+    base["name"] = str(base.get("name") or fallback_name).strip()[:60] or fallback_name
+    base["enabled"] = bool(base.get("enabled", False))
+    base["time"] = str(base.get("time") or "02:00").strip()
+    raw_days = base.get("weekdays")
+    if isinstance(raw_days, list):
+        base["weekdays"] = sorted({int(d) for d in raw_days if str(d).isdigit() and 1 <= int(d) <= 7}) or [1, 2, 3, 4, 5, 6, 7]
+    else:
+        base["weekdays"] = [1, 2, 3, 4, 5, 6, 7]
+    base["fast"] = bool(base.get("fast", True))
+    base["resume"] = bool(base.get("resume", True))
+    base["force_full"] = bool(base.get("force_full", False))
+    raw_depts = base.get("departments")
+    base["departments"] = [str(x).strip() for x in raw_depts if str(x).strip()] if isinstance(raw_depts, list) else []
+    raw_only = base.get("only")
+    base["only"] = [str(x).strip() for x in raw_only if _is_safe_segment(str(x).strip())] if isinstance(raw_only, list) else []
     return base
 
 
-def _save_schedule(output_dir: Path, data: dict) -> None:
+def _load_schedule_plans(output_dir: Path) -> list[dict]:
+    """读取多计划 schedule.json；自动兼容旧单计划格式并平滑迁移。"""
+    raw = _read_json(_schedule_file(output_dir))
+    if isinstance(raw, dict):
+        if isinstance(raw.get("plans"), list):
+            plans = [
+                _normalize_plan(p, fallback_id=f"plan-{idx + 1}", fallback_name=f"定时计划 {idx + 1}")
+                for idx, p in enumerate(raw["plans"])
+                if isinstance(p, dict)
+            ]
+            return plans
+        # 兼容旧单条格式
+        return [_normalize_plan(raw, fallback_id="default", fallback_name="默认定时计划")]
+    return [_default_schedule()]
+
+
+def _load_schedule(output_dir: Path) -> dict:
+    plans = _load_schedule_plans(output_dir)
+    return plans[0] if plans else _default_schedule()
+
+
+def _save_schedule_plans(output_dir: Path, plans: list[dict]) -> None:
     target = _schedule_file(output_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"version": 2, "plans": plans}
     tmp = target.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, target)
 
 
@@ -131,68 +176,165 @@ def _next_run_at(schedule: dict, now_dt: dt.datetime | None = None) -> str | Non
     return None
 
 
+def _build_schedule_response(plans: list[dict], now_dt: dt.datetime | None = None) -> dict:
+    now = now_dt or dt.datetime.now()
+    enriched: list[dict] = []
+    earliest_slot: str | None = None
+    earliest_name: str | None = None
+    for p in plans:
+        item = dict(p)
+        nxt = _next_run_at(item, now)
+        item["next_run_at"] = nxt
+        enriched.append(item)
+        if nxt and (earliest_slot is None or nxt < earliest_slot):
+            earliest_slot = nxt
+            earliest_name = item.get("name") or item.get("id")
+    primary = enriched[0] if enriched else _default_schedule()
+    return {
+        "plans": enriched,
+        "schedule": primary,
+        "next_run_at": earliest_slot,
+        "next_plan_name": earliest_name,
+        "server_time": now.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _validate_single_plan(payload: dict, existing: dict | None, idx: int) -> tuple[dict | None, str | None]:
+    cur = existing or _default_schedule(plan_id=f"plan-{uuid.uuid4().hex[:8]}", name=f"定时计划 {idx + 1}")
+    raw_id = str(payload.get("id") or cur["id"]).strip()
+    pid = raw_id if _is_safe_segment(raw_id) else f"plan-{uuid.uuid4().hex[:8]}"
+    name = str(payload.get("name", cur["name"]) or "").strip()[:60] or f"定时计划 {idx + 1}"
+    enabled = bool(payload.get("enabled", cur["enabled"]))
+    time_str = str(payload.get("time", cur["time"])).strip()
+    if not TIME_HHMM_RE.fullmatch(time_str):
+        return None, f"计划「{name}」的执行时间格式必须为 HH:MM（24 小时制，例如 21:30）"
+    raw_days = payload.get("weekdays", cur["weekdays"])
+    if not isinstance(raw_days, list):
+        return None, f"计划「{name}」的 weekdays 必须为 1–7 的整数列表"
+    try:
+        weekdays = sorted({int(d) for d in raw_days if 1 <= int(d) <= 7})
+    except (TypeError, ValueError):
+        return None, f"计划「{name}」的 weekdays 必须为 1–7 的整数列表"
+    if enabled and not weekdays:
+        return None, f"启用计划「{name}」时至少需要选择一个星期"
+    fast = bool(payload.get("fast", cur["fast"]))
+    resume = bool(payload.get("resume", cur["resume"]))
+    force_full = bool(payload.get("force_full", cur["force_full"]))
+    if resume and force_full:
+        return None, f"计划「{name}」中 --resume 不能与 --force-full 同时启用"
+    raw_only = payload.get("only", cur["only"])
+    if not isinstance(raw_only, list):
+        return None, f"计划「{name}」的 only 必须为项目 ID 列表"
+    only = list(dict.fromkeys(str(x).strip() for x in raw_only if _is_safe_segment(str(x).strip())))
+    raw_depts = payload.get("departments", cur.get("departments", []))
+    if not isinstance(raw_depts, list):
+        return None, f"计划「{name}」的 departments 必须为部门名称列表"
+    departments = list(dict.fromkeys(str(x).strip()[:80] for x in raw_depts if str(x).strip()))
+    merged = dict(cur)
+    merged.update({
+        "id": pid,
+        "name": name,
+        "enabled": enabled,
+        "time": time_str,
+        "weekdays": weekdays or [1, 2, 3, 4, 5, 6, 7],
+        "fast": fast,
+        "resume": resume,
+        "force_full": force_full,
+        "departments": departments,
+        "only": only,
+    })
+    return merged, None
+
+
 def _update_schedule(output_dir: Path, payload: dict) -> dict:
     with SCHEDULE_LOCK:
-        cur = _load_schedule(output_dir)
-        enabled = bool(payload.get("enabled", cur["enabled"]))
-        time_str = str(payload.get("time", cur["time"])).strip()
-        if not TIME_HHMM_RE.fullmatch(time_str):
-            return {"bad_request": True, "error": "执行时间格式必须为 HH:MM（24 小时制，例如 02:00）"}
-        raw_days = payload.get("weekdays", cur["weekdays"])
-        if not isinstance(raw_days, list):
-            return {"bad_request": True, "error": "weekdays 必须为 1–7 的整数列表"}
-        try:
-            weekdays = sorted({int(d) for d in raw_days if 1 <= int(d) <= 7})
-        except (TypeError, ValueError):
-            return {"bad_request": True, "error": "weekdays 必须为 1–7 的整数列表"}
-        if enabled and not weekdays:
-            return {"bad_request": True, "error": "启用定时扫描时至少需要选择一个星期"}
-        fast = bool(payload.get("fast", cur["fast"]))
-        resume = bool(payload.get("resume", cur["resume"]))
-        force_full = bool(payload.get("force_full", cur["force_full"]))
-        if resume and force_full:
-            return {"bad_request": True, "error": "--resume 不能与 --force-full 同时启用"}
-        raw_only = payload.get("only", cur["only"])
-        if not isinstance(raw_only, list):
-            return {"bad_request": True, "error": "only 必须为项目 ID 列表"}
-        only = [str(x) for x in raw_only if _is_safe_segment(str(x))]
-        cur.update({
-            "enabled": enabled,
-            "time": time_str,
-            "weekdays": weekdays or [1, 2, 3, 4, 5, 6, 7],
-            "fast": fast,
-            "resume": resume,
-            "force_full": force_full,
-            "only": only,
-        })
-        _save_schedule(output_dir, cur)
-        now = dt.datetime.now()
-        return {
-            "schedule": cur,
-            "next_run_at": _next_run_at(cur, now),
-            "server_time": now.strftime("%Y-%m-%d %H:%M:%S"),
-        }
+        cur_plans = _load_schedule_plans(output_dir)
+        by_id = {p["id"]: p for p in cur_plans}
+        if isinstance(payload.get("plans"), list):
+            raw_list = payload["plans"]
+            if len(raw_list) > 50:
+                return {"bad_request": True, "error": "定时计划最多支持配置 50 条"}
+            next_plans: list[dict] = []
+            seen_ids: set[str] = set()
+            for idx, item in enumerate(raw_list):
+                if not isinstance(item, dict):
+                    return {"bad_request": True, "error": "plans 列表中每项必须为 JSON 对象"}
+                existing = by_id.get(str(item.get("id") or "").strip())
+                validated, err = _validate_single_plan(item, existing, idx)
+                if err or validated is None:
+                    return {"bad_request": True, "error": err or "定时计划参数无效"}
+                if validated["id"] in seen_ids:
+                    validated["id"] = f"plan-{uuid.uuid4().hex[:8]}"
+                seen_ids.add(validated["id"])
+                next_plans.append(validated)
+            _save_schedule_plans(output_dir, next_plans)
+            return _build_schedule_response(next_plans)
+
+        # 向后兼容单条定时配置 payload
+        first = cur_plans[0] if cur_plans else _default_schedule()
+        validated, err = _validate_single_plan(payload, first, 0)
+        if err or validated is None:
+            return {"bad_request": True, "error": err or "定时计划参数无效"}
+        next_plans = [validated, *cur_plans[1:]]
+        _save_schedule_plans(output_dir, next_plans)
+        return _build_schedule_response(next_plans)
+
+
+def _resolve_plan_only_targets(plan: dict, cfg: dict) -> tuple[list[str] | None, str | None]:
+    """将计划的 departments + only 解析为 run_daily.py 的 --only 列表；全量返回 (None, None)。"""
+    only_ids = [str(x) for x in (plan.get("only") or []) if _is_safe_segment(str(x))]
+    depts = [str(x).strip() for x in (plan.get("departments") or []) if str(x).strip()]
+    if not only_ids and not depts:
+        return None, None
+    resolved: list[str] = list(only_ids)
+    if depts:
+        dept_set = set(depts)
+        scan_statuses = set(cfg.get("scan_statuses") or ["在研"])
+        catalog = _load_catalog(_effective_projects_csv(cfg), db=cfg.get("db"))
+        for p in catalog:
+            p_dept = str(p.get("department") or "").strip() or "未分组"
+            p_stat = str(p.get("status") or "").strip()
+            if p_dept in dept_set and (not scan_statuses or p_stat in scan_statuses):
+                resolved.append(str(p["project_id"]))
+    resolved = list(dict.fromkeys(resolved))
+    if not resolved:
+        return [], f"指定部门（{'、'.join(depts)}）当前没有处于在研状态的项目"
+    return resolved, None
 
 
 def _schedule_tick(cfg: dict, now_dt: dt.datetime | None = None) -> dict | None:
-    """检查当前分钟是否命中定时配置；命中则异步启动扫描并持久化触发槽位。"""
+    """检查当前分钟是否命中任意一条已启用的定时计划；命中则异步启动扫描并持久化触发槽位。"""
     output_dir: Path = cfg["output_dir"]
     now = now_dt or dt.datetime.now()
     slot = now.strftime("%Y-%m-%d %H:%M")
     hhmm = now.strftime("%H:%M")
     weekday = now.isoweekday()
     with SCHEDULE_LOCK:
-        sched = _load_schedule(output_dir)
-        if not sched.get("enabled"):
+        plans = _load_schedule_plans(output_dir)
+        matched_idx: int | None = None
+        for idx, sched in enumerate(plans):
+            if not sched.get("enabled"):
+                continue
+            if sched.get("time") != hhmm or weekday not in (sched.get("weekdays") or []):
+                continue
+            if sched.get("last_triggered_slot") == slot:
+                continue
+            matched_idx = idx
+            break
+        if matched_idx is None:
             return None
-        if sched.get("time") != hhmm or weekday not in (sched.get("weekdays") or []):
-            return None
-        if sched.get("last_triggered_slot") == slot:
-            return None
+
+        sched = plans[matched_idx]
         sched["last_triggered_slot"] = slot
         sched["last_triggered_at"] = now.isoformat(timespec="seconds")
+        only_targets, resolve_err = _resolve_plan_only_targets(sched, cfg)
+        if resolve_err:
+            sched["last_error"] = resolve_err
+            _save_schedule_plans(output_dir, plans)
+            return {"error": resolve_err, "plan_id": sched["id"]}
+
         payload = {
-            "only": sched.get("only") or None,
+            "only": only_targets,
             "fast": bool(sched.get("fast", True)),
             "resume": bool(sched.get("resume", True)),
             "force_full": bool(sched.get("force_full", False)),
@@ -202,13 +344,14 @@ def _schedule_tick(cfg: dict, now_dt: dt.datetime | None = None) -> dict | None:
         res = _start_scan_task(
             payload, ROOT, cfg["settings_path"], _effective_projects_csv(cfg),
             trigger="schedule", output_dir=output_dir,
+            triggered_by=f"schedule:{sched.get('name') or sched['id']}",
         )
         if res.get("task_id"):
             sched["last_task_id"] = res["task_id"]
             sched["last_error"] = None
         else:
             sched["last_error"] = res.get("error") or "定时触发失败"
-        _save_schedule(output_dir, sched)
+        _save_schedule_plans(output_dir, plans)
         return res
 
 
@@ -352,7 +495,7 @@ def _build_run_progress(date_str: str, run_id: str, data: dict,
             "owner": p.get("owner") or meta.get("owner") or "",
             "state": "ok" if p.get("status") == "ok" else "error",
             "status": p.get("status", "unknown"),
-            "total": (p.get("report_scores") or {}).get("total"),
+            "total": report_validate.normalize_score((p.get("report_scores") or {}).get("total")),
             "error": p.get("error"),
             "validation_problems": v_probs,
             "secret_patterns": s_pats,
@@ -434,7 +577,7 @@ def _build_run_progress(date_str: str, run_id: str, data: dict,
                 "project_id": p.get("project_id", ""),
                 "project_name": p.get("project_name") or p.get("project_id", ""),
                 "status": p.get("status", "unknown"),
-                "total": (p.get("report_scores") or {}).get("total"),
+                "total": report_validate.normalize_score((p.get("report_scores") or {}).get("total")),
                 "error": p.get("error"),
             }
             for p in projects
@@ -1102,10 +1245,80 @@ def _filter_run_progress(item: dict, allowed_pids: set[str]) -> dict:
     return out
 
 
+_RUN_ID_LOG_RE = re.compile(r"运行编号\s+([A-Za-z0-9._-]+)")
+
+
+def _parse_iso_ts(raw: str | None) -> float | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if d.tzinfo is not None:
+            d = d.astimezone().replace(tzinfo=None)
+        return d.timestamp()
+    except ValueError:
+        return None
+
+
+def _resolve_task_run(task: dict, output_dir: Path, runs: list[dict]) -> tuple[str, str] | None:
+    """将 Web / 定时触发任务精准关联到对应的 (date, run_id) 批次目录。"""
+    # 1. 任务元信息已记录 run_date / run_id
+    rdate = str(task.get("run_date") or "").strip()
+    rid = str(task.get("run_id") or "").strip()
+    if rdate and rid and _resolve_run_file(output_dir, rdate, rid).is_file():
+        return rdate, rid
+
+    run_by_id = {str(r.get("run_id") or ""): str(r.get("date") or "") for r in runs if r.get("run_id")}
+    # 2. 从任务日志（内存或持久化 .log 头部）提取 run_daily.py 输出的「运行编号 <run_id>」
+    log_lines: list[str] = list(task.get("logs") or [])
+    if not log_lines and task.get("task_id"):
+        lf = _web_tasks_dir(output_dir) / f"{task['task_id']}.log"
+        if lf.is_file():
+            try:
+                log_lines = lf.read_text(encoding="utf-8", errors="replace").splitlines()[:60]
+            except OSError:
+                log_lines = []
+    for line in log_lines[:80]:
+        m = _RUN_ID_LOG_RE.search(line)
+        if m:
+            found_rid = m.group(1)
+            found_date = run_by_id.get(found_rid) or str(task.get("started_at") or "")[:10]
+            if found_date and _resolve_run_file(output_dir, found_date, found_rid).is_file():
+                task["run_date"] = found_date
+                task["run_id"] = found_rid
+                return found_date, found_rid
+
+    # 3. 兜底：按 started_at 时间窗口（-5s ~ +45s）匹配最近启动的批次
+    t_ts = _parse_iso_ts(task.get("started_at"))
+    if t_ts is None:
+        return None
+    best: tuple[float, str, str] | None = None
+    t_user = str(task.get("triggered_by") or "").strip().lower()
+    for r in runs:
+        r_ts = _parse_iso_ts(r.get("started_at"))
+        if r_ts is None:
+            continue
+        delta = r_ts - t_ts
+        if -5.0 <= delta <= 45.0:
+            r_user = str(r.get("triggered_by") or "").strip().lower()
+            if t_user and r_user and t_user != r_user:
+                continue
+            score = abs(delta)
+            if best is None or score < best[0]:
+                best = (score, str(r["date"]), str(r["run_id"]))
+    if best is not None:
+        task["run_date"] = best[1]
+        task["run_id"] = best[2]
+        return best[1], best[2]
+    return None
+
+
 def _build_live_progress(output_dir: Path, projects_csv: Path | None = None,
                          settings_path: Path | None = None,
                          user: dict | None = None,
-                         db: platform_db.PlatformDB | None = None) -> dict:
+                         db: platform_db.PlatformDB | None = None,
+                         task_id: str | None = None) -> dict:
     allowed_pids = _allowed_pids_for_user(user, projects_csv, db=db)
     catalog = {p["project_id"]: p for p in _load_catalog(projects_csv, db=db)}
     settings = (_read_json(settings_path) if settings_path else None) or {}
@@ -1135,10 +1348,8 @@ def _build_live_progress(output_dir: Path, projects_csv: Path | None = None,
                 hist_by_mode.setdefault(mode, []).append(d)
                 hist_all.append(d)
 
-    active_runs: list[dict] = []
-    latest_run: dict | None = None
-    for idx, (r, data) in enumerate(loaded_runs):
-        mode = str(data.get("report_mode") or "")
+    def _make_progress_item(rdate: str, rid: str, rdata: dict) -> dict:
+        mode = str(rdata.get("report_mode") or "")
         mode_samples = hist_by_mode.get(mode) or hist_all
         hist_avg = (sum(mode_samples) / len(mode_samples)) if mode_samples else None
         pid_hist = dict(hist_by_pid_any)
@@ -1146,34 +1357,65 @@ def _build_live_progress(output_dir: Path, projects_csv: Path | None = None,
             if m == mode:
                 pid_hist[pid] = val
         item = _build_run_progress(
-            r["date"], r["run_id"], data,
+            rdate, rid, rdata,
             catalog=catalog, workdir=workdir, settings=settings,
             hist_by_pid=pid_hist, hist_global_avg=hist_avg,
             output_dir=output_dir,
         )
         if allowed_pids is not None:
             item = _filter_run_progress(item, allowed_pids)
-            if item["total_count"] == 0:
-                continue
+        return item
+
+    active_runs: list[dict] = []
+    latest_run: dict | None = None
+    built_by_key: dict[tuple[str, str], dict] = {}
+    for r, data in loaded_runs:
+        item = _make_progress_item(r["date"], r["run_id"], data)
+        if allowed_pids is not None and item["total_count"] == 0:
+            continue
+        built_by_key[(r["date"], r["run_id"])] = item
         if latest_run is None:
             latest_run = item
         if item["status"] == "running":
             active_runs.append(item)
+
     uname = (user or {}).get("username")
     is_admin = not user or user.get("role") in ("superadmin", "admin")
+    selected_task_obj: dict | None = None
     with SCAN_LOCK:
         visible_tasks = [
             t for t in reversed(list(SCAN_TASKS.values()))
             if is_admin or t.get("triggered_by") == uname
         ]
+        for t in visible_tasks:
+            _resolve_task_run(t, output_dir, runs)
+            if task_id and t.get("task_id") == task_id:
+                selected_task_obj = t
         all_tasks = [_serialize_task(t, include_logs=False) for t in visible_tasks]
         running_task = next(
             (_serialize_task(t, include_logs=True) for t in visible_tasks if t["status"] == "running"),
             None,
         )
+
+    selected_run: dict | None = None
+    if task_id and selected_task_obj is not None:
+        ref = _resolve_task_run(selected_task_obj, output_dir, runs)
+        if ref is not None:
+            rdate, rid = ref
+            if (rdate, rid) in built_by_key:
+                selected_run = built_by_key[(rdate, rid)]
+            else:
+                rdata = _read_json(_resolve_run_file(output_dir, rdate, rid))
+                if isinstance(rdata, dict):
+                    cand = _make_progress_item(rdate, rid, rdata)
+                    if allowed_pids is None or cand["total_count"] > 0:
+                        selected_run = cand
+
     return {
         "active_runs": active_runs,
         "latest_run": latest_run,
+        "selected_task_id": task_id if selected_task_obj is not None else None,
+        "selected_run": selected_run,
         "running_task": running_task,
         "tasks": all_tasks,
         "pause_state": _get_pause_state(output_dir),
@@ -1326,11 +1568,12 @@ def _parse_markdown_report(md_path: Path, checklist: dict, weights: dict | None 
             "effort": row[7] if len(row) > 7 else "",
         })
 
-    # 计算 8 维度得分（优先使用 scoring.score_result，回退到表格解析的 overview）
+    # 计算 8 维度得分（优先使用 scoring.score_result，回退到表格解析的 overview 并做 0–10 规范化）
     dims_out: list[dict] = []
     computed_scores = None
+    fallback_scores: dict | None = None
+    w = weights or {d["id"]: float(d["weight"]) for d in checklist["dimensions"]}
     if items:
-        w = weights or {d["id"]: float(d["weight"]) for d in checklist["dimensions"]}
         result = report_validate.build_result(items, issues)
         computed_scores = scoring.score_result(result, checklist, w)
         for d in checklist["dimensions"]:
@@ -1345,14 +1588,21 @@ def _parse_markdown_report(md_path: Path, checklist: dict, weights: dict | None 
                 "top_risk": cd["top_risk"],
             })
     else:
+        scored_dims: dict[str, float] = {}
+        cov_vals: list[float] = []
         for d in checklist["dimensions"]:
             did = str(d["id"])
             ov = overview.get(did)
             ov_counts = ov.get("counts") if isinstance(ov, dict) else None
+            dim_score = report_validate.normalize_score(ov.get("score")) if isinstance(ov, dict) else None
+            if dim_score is not None:
+                scored_dims[did] = dim_score
+            if isinstance(ov, dict) and ov.get("coverage") is not None:
+                cov_vals.append(float(ov["coverage"]))
             dims_out.append({
                 "id": did,
                 "name": d["name"],
-                "score": ov["score"] if ov else None,
+                "score": dim_score,
                 "coverage": (ov["coverage"] / 100.0) if ov and ov.get("coverage") is not None else None,
                 "counts": {
                     "PASS": ov_counts[0], "WARN": ov_counts[1],
@@ -1361,6 +1611,19 @@ def _parse_markdown_report(md_path: Path, checklist: dict, weights: dict | None 
                 } if isinstance(ov_counts, list) and len(ov_counts) == 5 else None,
                 "top_risk": "-",
             })
+        if scored_dims:
+            fb_total: float | None = None
+            if len(scored_dims) >= scoring.MIN_SCORED_DIMENSIONS:
+                w_sum = sum(w.get(did, 0.0) for did in scored_dims)
+                if w_sum > 0:
+                    fb_total = round(sum(scored_dims[did] * w.get(did, 0.0) for did in scored_dims) / w_sum, 1)
+            fallback_scores = {
+                "total": fb_total,
+                "grade": scoring.grade(fb_total, checklist),
+                "scored_dimensions": len(scored_dims),
+                "coverage": round(sum(cov_vals) / len(cov_vals) / 100.0, 3) if cov_vals else None,
+                "security_score": scored_dims.get("6"),
+            }
 
     issue_counts = {lv: 0 for lv in LEVELS}
     for iss in rich_issues:
@@ -1373,7 +1636,7 @@ def _parse_markdown_report(md_path: Path, checklist: dict, weights: dict | None 
         "dimensions": dims_out,
         "issues": rich_issues,
         "issue_counts": issue_counts,
-        "scores": report_validate.summarize_scores(computed_scores) if computed_scores else None,
+        "scores": report_validate.summarize_scores(computed_scores) if computed_scores else fallback_scores,
     }
     if mtime_ns:
         with REPORT_CACHE_LOCK:
@@ -1519,16 +1782,18 @@ def _build_overview(output_dir: Path, projects_csv: Path, checklist: dict,
             if p.get("status") != "ok":
                 continue
             sc = p.get("report_scores") or {}
-            if sc.get("total") is not None:
-                totals.append(float(sc["total"]))
-            if sc.get("security_score") is not None:
-                secs.append(float(sc["security_score"]))
-            if sc.get("total") is not None or sc.get("security_score") is not None:
+            t_val = report_validate.normalize_score(sc.get("total"))
+            s_val = report_validate.normalize_score(sc.get("security_score"))
+            if t_val is not None:
+                totals.append(t_val)
+            if s_val is not None:
+                secs.append(s_val)
+            if t_val is not None or s_val is not None:
                 proj_history.setdefault(p["project_id"], []).append({
                     "date": run["date"],
                     "run_id": run["run_id"],
-                    "total": sc.get("total"),
-                    "security": sc.get("security_score"),
+                    "total": t_val,
+                    "security": s_val,
                 })
         if totals or secs:
             trend_by_date[run["date"]] = {
@@ -1554,7 +1819,7 @@ def _build_overview(output_dir: Path, projects_csv: Path, checklist: dict,
         meta = catalog.get(pid, {})
         st = states.get(pid, {})
         rec = latest_projects.get(pid, {})
-        scores = rec.get("report_scores") or st.get("scores") or {}
+        scores = dict(rec.get("report_scores") or st.get("scores") or {})
         run_date = (latest_run["date"] if pid in latest_projects else None) or st.get("last_scan_date") or ""
         run_id = (latest_run["run_id"] if pid in latest_projects else None)
         report_path = rec.get("report_path") or st.get("last_report")
@@ -1571,17 +1836,37 @@ def _build_overview(output_dir: Path, projects_csv: Path, checklist: dict,
                     safe_report = cand
             except OSError:
                 safe_report = None
+        if safe_report is None and run_date and run_id and _is_safe_segment(pid):
+            try:
+                cand = (_resolve_report_dir(output_dir, run_date, run_id) / f"{pid}.md").resolve()
+                if cand.is_relative_to(reports_root) and cand.is_file():
+                    safe_report = cand
+            except OSError:
+                safe_report = None
         if safe_report is not None:
             try:
                 proj_weights, weights_key = _project_weights(meta, checklist)
                 parsed = _parse_markdown_report(safe_report, checklist, proj_weights, weights_key)
                 issue_counts = parsed["issue_counts"]
                 for d in parsed["dimensions"]:
-                    dim_scores[d["id"]] = d["score"]
-                    if d["score"] is not None:
-                        dim_buckets[d["id"]].append(float(d["score"]))
-                if not scores and parsed.get("scores"):
-                    scores = parsed["scores"]
+                    d_norm = report_validate.normalize_score(d["score"])
+                    dim_scores[d["id"]] = d_norm
+                    if d_norm is not None:
+                        dim_buckets[d["id"]].append(d_norm)
+                p_scores = parsed.get("scores") or {}
+                if p_scores:
+                    raw_total = scores.get("total")
+                    raw_sec = scores.get("security_score")
+                    bad_total = raw_total is None or not isinstance(raw_total, (int, float)) or isinstance(raw_total, bool) or not (0.0 <= float(raw_total) <= 10.0)
+                    bad_sec = raw_sec is None or not isinstance(raw_sec, (int, float)) or isinstance(raw_sec, bool) or not (0.0 <= float(raw_sec) <= 10.0)
+                    if not scores:
+                        scores = dict(p_scores)
+                    else:
+                        if bad_total and p_scores.get("total") is not None:
+                            scores["total"] = p_scores["total"]
+                            scores["grade"] = p_scores.get("grade") or scoring.grade(p_scores["total"], checklist)
+                        if bad_sec and p_scores.get("security_score") is not None:
+                            scores["security_score"] = p_scores["security_score"]
             except OSError:
                 pass
 
@@ -1600,8 +1885,13 @@ def _build_overview(output_dir: Path, projects_csv: Path, checklist: dict,
             if entry["date"] != run_date or entry["run_id"] != run_id:
                 prev_entry = entry
                 break
-        cur_total = scores.get("total")
-        cur_sec = scores.get("security_score")
+        cur_total = report_validate.normalize_score(scores.get("total"))
+        cur_sec = report_validate.normalize_score(scores.get("security_score"))
+        effective_grade = (
+            scoring.grade(cur_total, checklist)
+            if cur_total is not None
+            else (scores.get("grade") or ("扫描失败" if status == "error" else "暂未扫描"))
+        )
         delta_total = (
             round(float(cur_total) - float(prev_entry["total"]), 1)
             if prev_entry and cur_total is not None and prev_entry.get("total") is not None
@@ -1633,7 +1923,7 @@ def _build_overview(output_dir: Path, projects_csv: Path, checklist: dict,
             "delta_total": delta_total,
             "delta_security": delta_security,
             "prev_date": prev_entry["date"] if prev_entry else None,
-            "grade": scores.get("grade") or ("扫描失败" if status == "error" else "暂未扫描"),
+            "grade": effective_grade,
             "security": cur_sec,
             "coverage": scores.get("coverage"),
             "scored_dimensions": scores.get("scored_dimensions"),
@@ -2016,8 +2306,13 @@ def _start_scan_task(payload: dict, root: Path, settings_path: Path, projects_cs
             assert proc.stdout is not None
             for line in proc.stdout:
                 clean = line.rstrip("\n")
+                m_rid = _RUN_ID_LOG_RE.search(clean)
                 with SCAN_LOCK:
                     task["logs"].append(clean)
+                    if m_rid and not task.get("run_id"):
+                        task["run_id"] = m_rid.group(1)
+                        task["run_date"] = str(task.get("started_at") or "")[:10]
+                        _persist_task_meta(output_dir, task)
                 _append_task_log(output_dir, task_id, clean)
             rc = proc.wait()
             with SCAN_LOCK:
@@ -2382,6 +2677,11 @@ class AuditHandler(BaseHTTPRequestHandler):
                 if not p.get("project_name") and meta.get("project_name"):
                     p["project_name"] = meta["project_name"]
                 p["has_rejected_draft"] = bool(_is_safe_segment(pid) and (res_dir / f"{pid}.rejected.md").is_file())
+                if isinstance(p.get("report_scores"), dict):
+                    rs = dict(p["report_scores"])
+                    rs["total"] = report_validate.normalize_score(rs.get("total"))
+                    rs["security_score"] = report_validate.normalize_score(rs.get("security_score"))
+                    p["report_scores"] = rs
                 visible_projects.append(p)
             data["projects"] = visible_projects
             if allowed_pids is not None:
@@ -2484,13 +2784,76 @@ class AuditHandler(BaseHTTPRequestHandler):
             assert cur_user is not None
             if not self._require_role(cur_user, ("superadmin", "admin")):
                 return
-            managed_csv = _managed_projects_csv(output_dir)
-            if db.list_projects():
-                db.export_projects_csv(managed_csv)
-            src = managed_csv if managed_csv.is_file() else effective_csv
-            raw_csv = src.read_text(encoding="utf-8-sig") if src.is_file() else (",".join(platform_db.PROJECT_CSV_FIELDS) + "\n")
-            data_bytes = ("\ufeff" + raw_csv).encode("utf-8")
-            return self._send_binary(data_bytes, "text/csv; charset=utf-8", "projects.csv")
+            import io as _io
+            qs = urllib.parse.parse_qs(parsed.query)
+            status_f = (qs.get("status", [""])[0] or "").strip()
+            dept_f = (qs.get("department", [""])[0] or "").strip()
+            owner_f = (qs.get("owner", [""])[0] or "").strip()
+            stale_f = (qs.get("stale", [""])[0] or "").strip()
+            gh_f = (qs.get("git_health", [""])[0] or "").strip()
+            q_f = (qs.get("q", [""])[0] or "").strip().lower()
+
+            projects = _load_catalog(effective_csv, db=db)
+            thresholds = db.get_stale_thresholds()
+            run_git_errors = _latest_run_git_errors(output_dir)
+            state_dir = output_dir / "state"
+            gh_label_map = {"ok": "正常", "error": "地址/分支异常", "unknown": "尚未校验"}
+            stale_label_map = {"critical": "严重停滞", "warning": "久未更新", "active": "维护活跃", "unknown": "待采集"}
+
+            export_rows = []
+            for p in projects:
+                item = dict(p)
+                pid = item["project_id"]
+                st = _read_json(state_dir / f"{pid}.json") if state_dir.is_dir() else None
+                item.update(_merge_project_code_metrics(item, st if isinstance(st, dict) else {}, thresholds))
+                gh, gh_reason = _compute_git_health(item, st if isinstance(st, dict) else None, run_git_errors.get(pid))
+                item["git_health"] = gh
+                item["git_health_reason"] = gh_reason
+
+                if status_f and item.get("status") != status_f:
+                    continue
+                if dept_f and (item.get("department") or "").strip() != dept_f:
+                    continue
+                if owner_f:
+                    owners_list = [s.strip() for s in re.split(r"[、,，/;；]+", str(item.get("owner") or "")) if s.strip()]
+                    if owner_f not in owners_list:
+                        continue
+                if stale_f == "stale" and item.get("stale_level") not in ("warning", "critical"):
+                    continue
+                if stale_f and stale_f != "stale" and item.get("stale_level") != stale_f:
+                    continue
+                if gh_f and gh != gh_f:
+                    continue
+                if q_f:
+                    hay = " ".join(str(item.get(k) or "") for k in (
+                        "project_id", "project_name", "department", "owner", "git_url", "branch", "tech_stack", "git_health_reason"
+                    )).lower()
+                    if q_f not in hay:
+                        continue
+                export_rows.append(item)
+
+            extra_cols = ("仓库状态", "仓库/分支异常原因", "最近校验时间", "代码量(LOC)", "最后提交时间", "维护活跃度")
+            fieldnames = list(platform_db.PROJECT_CSV_FIELDS) + list(extra_cols)
+            buf = _io.StringIO()
+            writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            for it in export_rows:
+                row_out = {k: it.get(k, "") for k in platform_db.PROJECT_CSV_FIELDS}
+                sl = str(it.get("stale_level") or "unknown")
+                days = it.get("inactive_days")
+                stale_txt = stale_label_map.get(sl, sl)
+                if days is not None and sl in ("critical", "warning", "active"):
+                    stale_txt = f"{stale_txt}({days}天)"
+                row_out["仓库状态"] = gh_label_map.get(str(it.get("git_health") or "unknown"), "尚未校验")
+                row_out["仓库/分支异常原因"] = it.get("git_health_reason") or ""
+                row_out["最近校验时间"] = (str(it.get("git_checked_at") or "")[:19].replace("T", " "))
+                row_out["代码量(LOC)"] = "" if it.get("loc_total") is None else str(it.get("loc_total"))
+                row_out["最后提交时间"] = str(it.get("last_commit_at") or "")[:10]
+                row_out["维护活跃度"] = stale_txt
+                writer.writerow(row_out)
+            data_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+            fname = "projects_filtered.csv" if any((status_f, dept_f, owner_f, stale_f, gh_f, q_f)) else "projects.csv"
+            return self._send_binary(data_bytes, "text/csv; charset=utf-8", fname)
 
         if path == "/api/projects":
             projects = _load_catalog(effective_csv, db=db)
@@ -2600,17 +2963,16 @@ class AuditHandler(BaseHTTPRequestHandler):
             if not self._require_role(cur_user, ("superadmin", "admin")):
                 return
             with SCHEDULE_LOCK:
-                sched = _load_schedule(output_dir)
+                plans = _load_schedule_plans(output_dir)
                 now = dt.datetime.now()
-            return self._send_json(200, {
-                "schedule": sched,
-                "next_run_at": _next_run_at(sched, now),
-                "server_time": now.strftime("%Y-%m-%d %H:%M:%S"),
-            })
+            return self._send_json(200, _build_schedule_response(plans, now))
 
         if path == "/api/scans/progress":
+            qs = urllib.parse.parse_qs(parsed.query)
+            req_tid = (qs.get("task_id", [""])[0] or "").strip() or None
             return self._send_json(200, _build_live_progress(
-                output_dir, effective_csv, self.cfg["settings_path"], user=cur_user, db=db
+                output_dir, effective_csv, self.cfg["settings_path"],
+                user=cur_user, db=db, task_id=req_tid,
             ))
 
         if path == "/api/scans":
@@ -3404,8 +3766,13 @@ class AuditHandler(BaseHTTPRequestHandler):
             res = _update_schedule(self.cfg["output_dir"], payload)
             if res.get("bad_request"):
                 return self._send_json(400, {"error": res["error"]})
-            db.record_audit(cur_user, "update_schedule", target="schedule.json",
-                            detail={"enabled": payload.get("enabled"), "time": payload.get("time")}, client_ip=client_ip)
+            db.record_audit(
+                cur_user,
+                "update_schedule",
+                target="schedule.json",
+                detail={"plan_count": len(res.get("plans") or []), "next_run_at": res.get("next_run_at")},
+                client_ip=client_ip,
+            )
             return self._send_json(200, res)
 
         if path.startswith("/api/runs/") and path.endswith("/delete"):

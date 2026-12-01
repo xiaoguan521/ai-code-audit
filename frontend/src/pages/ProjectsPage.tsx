@@ -30,6 +30,7 @@ import {
 import { api } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import type { AuthUser, CatalogProject, GitProbeResult, StaleThresholds } from "../types";
+import { downloadBlob, sanitizeFilename } from "../utils/markdown";
 
 interface Props {
   currentUser: AuthUser;
@@ -145,6 +146,88 @@ function topLangs(langs?: Record<string, number>): string {
     .sort((a, b) => b[1] - a[1])
     .slice(0, 3);
   return entries.map(([k]) => k).join(" / ");
+}
+
+function csvCell(v: string | number | null | undefined): string {
+  const s = String(v ?? "");
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+const GIT_HEALTH_LABEL: Record<string, string> = {
+  ok: "正常",
+  error: "地址/分支异常",
+  unknown: "尚未校验",
+};
+
+const STALE_LABEL: Record<string, string> = {
+  critical: "严重停滞",
+  warning: "久未更新",
+  active: "维护活跃",
+  unknown: "待采集",
+};
+
+function buildProjectsCsv(list: CatalogProject[]): string {
+  // 保留全部标准导入字段（可直接重新导入），并在末尾补充仓库状态、异常原因与代码活跃度列
+  const header = [
+    "project_id",
+    "project_name",
+    "department",
+    "owner",
+    "vcs_type",
+    "git_url",
+    "branch",
+    "status",
+    "tech_stack",
+    "project_type",
+    "core_flows",
+    "scope_out",
+    "materials_dir",
+    "weights",
+    "notes",
+    "仓库状态",
+    "仓库/分支异常原因",
+    "最近校验时间",
+    "代码量(LOC)",
+    "最后提交时间",
+    "维护活跃度",
+  ];
+  const lines = [
+    header.map(csvCell).join(","),
+    ...list.map((p) => {
+      const gh = p.git_health || "unknown";
+      const sl = p.stale_level || "unknown";
+      const staleTxt =
+        p.inactive_days != null && sl !== "unknown"
+          ? `${STALE_LABEL[sl] || sl}(${p.inactive_days}天)`
+          : STALE_LABEL[sl] || "待采集";
+      return [
+        p.project_id,
+        p.project_name,
+        p.department,
+        p.owner,
+        p.vcs_type || "git",
+        p.git_url,
+        p.branch,
+        p.status,
+        p.tech_stack,
+        p.project_type || "",
+        p.core_flows || "",
+        p.scope_out || "",
+        p.materials_dir || "",
+        p.weights || "",
+        p.notes || "",
+        GIT_HEALTH_LABEL[gh] || "尚未校验",
+        p.git_health_reason || "",
+        p.git_checked_at ? p.git_checked_at.slice(0, 19).replace("T", " ") : "",
+        p.loc_total != null ? p.loc_total : "",
+        p.last_commit_at ? p.last_commit_at.slice(0, 10) : "",
+        staleTxt,
+      ]
+        .map(csvCell)
+        .join(",");
+    }),
+  ];
+  return "\ufeff" + lines.join("\n");
 }
 
 export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onOpenReport, onScanStarted }: Props) {
@@ -718,6 +801,17 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
     }
   };
 
+  const handleExportCsv = (list: CatalogProject[], scopeTag: string) => {
+    if (list.length === 0) {
+      pushToast("error", "当前没有可导出的项目数据");
+      return;
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const fname = `${sanitizeFilename(`projects_${scopeTag}_${list.length}项_${today}`)}.csv`;
+    downloadBlob(fname, buildProjectsCsv(list), "text/csv;charset=utf-8");
+    pushToast("success", `已导出 ${list.length} 个项目（含仓库状态与异常原因）：${fname}`);
+  };
+
   const rangeStart = filtered.length === 0 ? 0 : pageSize <= 0 ? 1 : (safePage - 1) * pageSize + 1;
   const rangeEnd = pageSize <= 0 ? filtered.length : Math.min(filtered.length, safePage * pageSize);
 
@@ -839,16 +933,51 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                       >
                         <Upload size={13} /> 导入 CSV 清册
                       </button>
-                      <button
-                        type="button"
-                        className="toolbar-dropdown-item"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          void api.downloadProjectsCsv();
-                        }}
-                      >
-                        <Download size={13} /> 导出 CSV 清册
-                      </button>
+                      {hasActiveFilters ? (
+                        <>
+                          <button
+                            type="button"
+                            className="toolbar-dropdown-item"
+                            disabled={filtered.length === 0}
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              const tagParts = [
+                                gitHealthFilter === "error" ? "地址分支异常" : gitHealthFilter,
+                                staleFilter,
+                                deptFilter,
+                                ownerFilter,
+                                statusFilter,
+                              ].filter(Boolean);
+                              handleExportCsv(filtered, tagParts.join("_") || "当前筛选");
+                            }}
+                          >
+                            <Download size={13} /> 导出当前筛选 CSV ({filtered.length}条)
+                          </button>
+                          <button
+                            type="button"
+                            className="toolbar-dropdown-item"
+                            disabled={projects.length === 0}
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              handleExportCsv(projects, "全量清册");
+                            }}
+                          >
+                            <Download size={13} /> 导出全量清册 CSV ({projects.length}条)
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="toolbar-dropdown-item"
+                          disabled={projects.length === 0}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            handleExportCsv(projects, "全量清册");
+                          }}
+                        >
+                          <Download size={13} /> 导出 CSV 清册 ({projects.length}条)
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -972,6 +1101,15 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                 }}
               >
                 <Users size={12} /> 改负责人/部门
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "4px 9px", fontSize: 12 }}
+                disabled={busy}
+                onClick={() => handleExportCsv(selectedProjects, "已勾选")}
+              >
+                <Download size={12} /> 导出选中
               </button>
               <button
                 type="button"

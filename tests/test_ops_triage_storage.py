@@ -1,11 +1,13 @@
 """专项集成测试：问题整改与误报豁免、批量改负责人/部门、磁盘观测与清理、SQLite 热备份下载。"""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import sqlite3
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.cookiejar import CookieJar
@@ -17,6 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "runner"))
 
 import platform_db  # noqa: E402
+import report_validate  # noqa: E402
+import scoring  # noqa: E402
 import web_server  # noqa: E402
 
 
@@ -374,6 +378,257 @@ class OpsTriageStorageTests(unittest.TestCase):
         code, del2 = sa.request("POST", "/api/runs/2026-11-24.interrupted/default/delete")
         self.assertEqual(code, 200)
         self.assertFalse(renamed_dir.exists())
+
+    def test_progress_switches_by_task_id_and_filtered_projects_csv_export(self) -> None:
+        """验证实时进度按 task_id 切换历史批次，及项目管理导出 CSV 按筛选条件并附带异常原因。"""
+        sa = _Client(self.base_url)
+        self.assertEqual(sa.request("POST", "/api/auth/login", {"username": "admin", "password": "SuperPassword123"})[0], 200)
+
+        # 1. 在 SCAN_TASKS 中注入两条历史触发记录，分别通过日志运行编号匹配 cur3 与 cur5
+        t_old = {
+            "task_id": "210001-oldtask1",
+            "trigger": "manual",
+            "triggered_by": "admin",
+            "command": "python3 run_daily.py",
+            "status": "completed",
+            "started_at": "2026-11-22T21:00:01",
+            "finished_at": "2026-11-22T21:05:00",
+            "returncode": 0,
+            "logs": ["[21:00:02] 启动扫描，运行编号 cur3"],
+        }
+        t_new = {
+            "task_id": "210002-newtask2",
+            "trigger": "schedule",
+            "triggered_by": "schedule",
+            "command": "python3 run_daily.py",
+            "status": "completed",
+            "started_at": "2026-11-24T21:00:02",
+            "finished_at": "2026-11-24T21:05:00",
+            "returncode": 0,
+            "logs": ["[21:00:03] 启动扫描，运行编号 cur5"],
+        }
+        with web_server.SCAN_LOCK:
+            web_server.SCAN_TASKS[t_old["task_id"]] = t_old
+            web_server.SCAN_TASKS[t_new["task_id"]] = t_new
+        try:
+            code, p_old = sa.request("GET", "/api/scans/progress?task_id=210001-oldtask1")
+            self.assertEqual(code, 200)
+            self.assertEqual(p_old["selected_task_id"], "210001-oldtask1")
+            self.assertIsNotNone(p_old["selected_run"])
+            self.assertEqual(p_old["selected_run"]["run_id"], "cur3")
+            self.assertEqual(p_old["latest_run"]["run_id"], "cur5")
+
+            code, p_new = sa.request("GET", "/api/scans/progress?task_id=210002-newtask2")
+            self.assertEqual(code, 200)
+            self.assertEqual(p_new["selected_run"]["run_id"], "cur5")
+        finally:
+            with web_server.SCAN_LOCK:
+                web_server.SCAN_TASKS.pop("210001-oldtask1", None)
+                web_server.SCAN_TASKS.pop("210002-newtask2", None)
+
+        # 2. 标记 proj-b 仓库探测异常，验证 /api/projects/export?git_health=error 只导出异常项且含异常原因
+        self.db.update_project_git_check("proj-a", ok=True, error="")
+        self.db.update_project_git_check("proj-b", ok=False, error="远端未找到分支「main」")
+        code, raw_csv = sa.request_raw("GET", "/api/projects/export?git_health=error")
+        self.assertEqual(code, 200)
+        text = raw_csv.decode("utf-8-sig")
+        self.assertIn("仓库状态", text)
+        self.assertIn("仓库/分支异常原因", text)
+        self.assertIn("proj-b", text)
+        self.assertIn("远端未找到分支「main」", text)
+        self.assertNotIn("proj-a", text)
+
+    def test_multi_plan_schedule_crud_migration_and_weekday_dispatch(self) -> None:
+        """验证定时扫描支持多条独立计划（周一/周二按项目或按部门分批）、兼容旧版配置迁移与精准触发。"""
+        sa = _Client(self.base_url)
+        self.assertEqual(sa.request("POST", "/api/auth/login", {"username": "admin", "password": "SuperPassword123"})[0], 200)
+
+        # 1. 写入旧版单计划 schedule.json，验证 GET /api/schedule 自动无损迁移到 plans 列表
+        sched_path = self.output_dir / "state" / "schedule.json"
+        sched_path.write_text(
+            json.dumps({
+                "enabled": True,
+                "time": "21:30",
+                "weekdays": [1, 2, 3, 4, 5],
+                "fast": True,
+                "resume": True,
+                "force_full": False,
+                "only": ["proj-a"],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        code, migrated = sa.request("GET", "/api/schedule")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(migrated["plans"]), 1)
+        self.assertEqual(migrated["plans"][0]["time"], "21:30")
+        self.assertEqual(migrated["plans"][0]["only"], ["proj-a"])
+        self.assertEqual(migrated["plans"][0]["departments"], [])
+
+        # 2. 保存多条独立计划：周一扫指定项目 proj-a，周二按部门动态扫研发二部（解析为 proj-b）
+        code, saved = sa.request("POST", "/api/schedule", {
+            "plans": [
+                {
+                    "id": "plan-mon",
+                    "name": "周一指定项目",
+                    "enabled": True,
+                    "time": "21:30",
+                    "weekdays": [1],
+                    "fast": True,
+                    "resume": True,
+                    "force_full": False,
+                    "departments": [],
+                    "only": ["proj-a"],
+                },
+                {
+                    "id": "plan-tue",
+                    "name": "周二研发二部",
+                    "enabled": True,
+                    "time": "22:00",
+                    "weekdays": [2],
+                    "fast": False,
+                    "resume": False,
+                    "force_full": True,
+                    "departments": ["研发二部"],
+                    "only": [],
+                },
+            ]
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(len(saved["plans"]), 2)
+        self.assertIsNotNone(saved["next_run_at"])
+        self.assertIn(saved["next_plan_name"], ("周一指定项目", "周二研发二部"))
+
+        # 3. 验证 _schedule_tick 在周一 21:30 仅触发 proj-a，在周二 22:00 动态解析研发二部触发 proj-b
+        calls: list[tuple[dict, str]] = []
+
+        def fake_start_scan(payload, root, settings_path, projects_csv,
+                            trigger="manual", output_dir=None, triggered_by=""):
+            calls.append((dict(payload), triggered_by))
+            return {"task_id": f"task-{len(calls)}", "status": "running", "command": "fake"}
+
+        mon_dt = dt.datetime(2026, 11, 30, 21, 30, 5)  # 2026-11-30 为周一
+        tue_dt = dt.datetime(2026, 12, 1, 22, 0, 5)    # 2026-12-01 为周二
+        self.assertEqual(mon_dt.isoweekday(), 1)
+        self.assertEqual(tue_dt.isoweekday(), 2)
+
+        with mock.patch.object(web_server, "_start_scan_task", side_effect=fake_start_scan):
+            r_mon = web_server._schedule_tick(self.server.cfg, now_dt=mon_dt)
+            self.assertIsNotNone(r_mon)
+            self.assertEqual(r_mon["task_id"], "task-1")
+            # 同一分钟幂等不重复触发
+            self.assertIsNone(web_server._schedule_tick(self.server.cfg, now_dt=mon_dt))
+            # 周二 21:30 不应命中周一计划
+            self.assertIsNone(web_server._schedule_tick(self.server.cfg, now_dt=dt.datetime(2026, 12, 1, 21, 30, 5)))
+            # 周二 22:00 命中周二部门计划
+            r_tue = web_server._schedule_tick(self.server.cfg, now_dt=tue_dt)
+            self.assertIsNotNone(r_tue)
+            self.assertEqual(r_tue["task_id"], "task-2")
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0]["only"], ["proj-a"])
+        self.assertTrue(calls[0][0]["fast"])
+        self.assertTrue(calls[0][0]["resume"])
+        self.assertEqual(calls[0][1], "schedule:周一指定项目")
+
+        self.assertEqual(calls[1][0]["only"], ["proj-b"])
+        self.assertFalse(calls[1][0]["fast"])
+        self.assertTrue(calls[1][0]["force_full"])
+        self.assertEqual(calls[1][1], "schedule:周二研发二部")
+
+        # 4. 验证触发状态已持久化回各条计划
+        code, after = sa.request("GET", "/api/schedule")
+        self.assertEqual(code, 200)
+        by_id = {p["id"]: p for p in after["plans"]}
+        self.assertEqual(by_id["plan-mon"]["last_task_id"], "task-1")
+        self.assertEqual(by_id["plan-tue"]["last_task_id"], "task-2")
+
+    def test_score_bounds_normalization_and_dashboard_self_healing(self) -> None:
+        """验证评分解析严格限制在 0–10 区间（防止算式分子/加权得分/百分制/模型超分）及看板历史脏分自愈。"""
+        # 1. normalize_score 边界单元测试
+        self.assertEqual(report_validate.normalize_score(8.2), 8.2)
+        self.assertEqual(report_validate.normalize_score(78), 7.8)
+        self.assertEqual(report_validate.normalize_score(100), 10.0)
+        self.assertEqual(report_validate.normalize_score(9, raw_text="9 / 100"), 0.9)
+        self.assertIsNone(report_validate.normalize_score(10.5))
+        self.assertIsNone(report_validate.normalize_score(12.0))
+        self.assertIsNone(report_validate.normalize_score(720.0))
+        self.assertIsNone(report_validate.normalize_score(-1.0))
+
+        # 2. 模拟 fast 模式无 64 项表格、且包含“加权得分”列和“项目评分 = 720 / 100 = 7.2”的报告
+        checklist = scoring.load_checklist()
+        weights = {d["id"]: float(d["weight"]) for d in checklist["dimensions"]}
+        tricky_md = """# demo 八性代码质量审查报告
+
+## 评分总览
+| 维度 | 权重 | 加权得分 | 得分 | 覆盖率 | 评分说明 |
+| --- | --- | --- | --- | --- | --- |
+| 1. 功能适合性 | 15% | 120.0 | 8.0 | 80% | 80分 |
+| 2. 性能效率 | 12% | 84.0 | 7.0 | 80% | 良好 |
+| 3. 可靠性 | 14% | 98.0 | 7.0 | 80% | 良好 |
+| 4. 稳定性 | 12% | 84.0 | 7.0 | 80% | 良好 |
+| 5. 易用性 | 8% | 64.0 | 8.0 | 80% | 良好 |
+| 6. 安全性 | 18% | 117.0 | 65 | 80% | 百分制示例 |
+| 7. 兼容性 | 9% | 63.0 | 7.0 | 80% | 良好 |
+| 8. 可维护性 | 12% | 84.0 | 7.0 | 80% | 良好 |
+
+项目评分 = 720 / 100 = 7.2（基于 8/8 个维度）
+安全评分：65
+"""
+        val = report_validate.validate_report(tricky_md, self.workdir, checklist, weights, "fast")
+        self.assertIsNotNone(val["scores"])
+        self.assertLessEqual(val["scores"]["total"], 10.0)
+        self.assertGreaterEqual(val["scores"]["total"], 0.0)
+        self.assertEqual(val["scores"]["security_score"], 6.5)
+
+        # 3. 模拟仅 4 个维度且声明超 10 分的报告：不得产出 >10 分
+        over_ten_md = """# demo2 八性代码质量审查报告
+
+## 评分总览
+| 维度 | 得分 | 覆盖率 |
+| --- | --- | --- |
+| 1. 功能适合性 | 11.5 | 80% |
+| 2. 性能效率 | 8.0 | 80% |
+| 3. 可靠性 | 8.0 | 80% |
+| 4. 稳定性 | 8.0 | 80% |
+
+总评分：12.5
+安全评分：15.0
+"""
+        val2 = report_validate.validate_report(over_ten_md, self.workdir, checklist, weights, "fast")
+        self.assertIsNone(val2["scores"]["total"])
+        self.assertIsNone(val2["scores"]["security_score"])
+        self.assertTrue(any("超出有效范围" in p for p in val2["problems"]))
+
+        # 4. 注入已落盘的脏分数（total=720, security=65），验证 /api/overview 与 /api/runs 自动自愈
+        dirty_run_file = self.output_dir / "results" / "2026-11-24" / "cur5" / "_run.json"
+        dirty_data = json.loads(dirty_run_file.read_text(encoding="utf-8"))
+        dirty_data["projects"][0]["report_scores"] = {
+            "total": 720.0,
+            "security_score": 65.0,
+            "grade": "良好",
+            "coverage": 1.0,
+        }
+        dirty_run_file.write_text(json.dumps(dirty_data, ensure_ascii=False), encoding="utf-8")
+
+        sa = _Client(self.base_url)
+        self.assertEqual(sa.request("POST", "/api/auth/login", {"username": "admin", "password": "SuperPassword123"})[0], 200)
+        code, ov = sa.request("GET", "/api/overview")
+        self.assertEqual(code, 200)
+        row_a = next(r for r in ov["rows"] if r["project_id"] == "proj-a")
+        self.assertIsNotNone(row_a["total"])
+        self.assertLessEqual(row_a["total"], 10.0)
+        self.assertLessEqual(row_a["security"], 10.0)
+        for pt in ov["trend"]:
+            if pt["total"] is not None:
+                self.assertLessEqual(pt["total"], 10.0)
+            if pt["security"] is not None:
+                self.assertLessEqual(pt["security"], 10.0)
+
+        code, run_det = sa.request("GET", "/api/runs/2026-11-24/cur5")
+        self.assertEqual(code, 200)
+        rs = run_det["projects"][0]["report_scores"]
+        self.assertIsNone(rs["total"])
+        self.assertEqual(rs["security_score"], 6.5)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { AlertTriangle, Download } from "lucide-react";
+import { AlertTriangle, Download, Filter } from "lucide-react";
 import type { OverviewResponse, ProjectRow } from "../types";
 
 function csvCell(v: string | number | null | undefined): string {
@@ -27,6 +27,8 @@ const fmtPct = (v: number | null | undefined) => (v == null ? "—" : `${Math.ro
 export function DashboardPage({ data, loading, onOpenReport }: Props) {
   const [dept, setDept] = useState("");
   const [grade, setGrade] = useState("");
+  const [p0Only, setP0Only] = useState(false);
+  const [p1Only, setP1Only] = useState(false);
   const [staleOnly, setStaleOnly] = useState(false);
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<keyof ProjectRow>("total");
@@ -45,6 +47,8 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
         (r) =>
           (!dept || r.department === dept) &&
           (!grade || r.grade === grade) &&
+          (!p0Only || (r.P0 || 0) > 0) &&
+          (!p1Only || (r.P1 || 0) > 0) &&
           (!staleOnly || r.stale_level === "warning" || r.stale_level === "critical") &&
           (!q || `${r.project_name} ${r.project_id} ${r.owner} ${r.tech_stack}`.toLowerCase().includes(q))
       )
@@ -56,24 +60,28 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
         if (bv == null) return -1;
         return (av > bv ? 1 : av < bv ? -1 : 0) * (sortAsc ? 1 : -1);
       });
-  }, [rows, dept, grade, staleOnly, search, sortKey, sortAsc]);
+  }, [rows, dept, grade, p0Only, p1Only, staleOnly, search, sortKey, sortAsc]);
 
   const kpis = useMemo(() => {
     const scored = filtered.filter((r) => r.total != null);
     const secScored = filtered.filter((r) => r.security != null);
     const avg = (arr: number[]) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
-    const sum = (k: "P0" | "P1" | "security_p0") => filtered.reduce((a, r) => a + (r[k] || 0), 0);
+    const sum = (list: ProjectRow[], k: "P0" | "P1" | "security_p0") => list.reduce((a, r) => a + (r[k] || 0), 0);
     const failCount = filtered.filter((r) => r.status === "error").length;
     const staleWarn = rows.filter((r) => r.stale_level === "warning").length;
     const staleCrit = rows.filter((r) => r.stale_level === "critical").length;
+    const p0Projects = rows.filter((r) => (r.P0 || 0) > 0).length;
+    const p1Projects = rows.filter((r) => (r.P1 || 0) > 0).length;
     return {
       totalCount: filtered.length,
       failCount,
       avgTotal: avg(scored.map((r) => r.total as number)),
       avgSec: avg(secScored.map((r) => r.security as number)),
-      p0: sum("P0"),
-      p1: sum("P1"),
-      secP0: sum("security_p0"),
+      p0: sum(rows, "P0"),
+      p1: sum(rows, "P1"),
+      secP0: sum(rows, "security_p0"),
+      p0Projects,
+      p1Projects,
       staleWarn,
       staleCrit,
     };
@@ -155,51 +163,89 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
   return (
     <div>
       <div className="tiles">
-        <div className="card">
-          <div className="tile-label">纳入项目数</div>
+        <div className="card kpi-static">
+          <div className="tile-label">
+            <span>纳入项目数</span>
+            <span className="kpi-badge-static">统计</span>
+          </div>
           <div className="tile-value">{kpis.totalCount}</div>
           <div className="tile-note">
             {kpis.failCount ? `其中最近扫描失败 ${kpis.failCount} 个` : "最近批次运行正常"}
           </div>
         </div>
-        <div className="card">
-          <div className="tile-label">平均总评分</div>
+        <div className="card kpi-static">
+          <div className="tile-label">
+            <span>平均总评分</span>
+            <span className="kpi-badge-static">统计</span>
+          </div>
           <div className="tile-value">{fmt1(kpis.avgTotal)}</div>
           <div className="tile-note">0–10 分制，基于已评分维度</div>
         </div>
-        <div className="card">
-          <div className="tile-label">平均安全评分</div>
+        <div className="card kpi-static">
+          <div className="tile-label">
+            <span>平均安全评分</span>
+            <span className="kpi-badge-static">统计</span>
+          </div>
           <div className="tile-value">{fmt1(kpis.avgSec)}</div>
           <div className="tile-note">安全性维度均分</div>
         </div>
-        <div className="card">
-          <div className="tile-label">P0 致命问题</div>
+        <div
+          className={`card kpi-clickable tone-critical ${p0Only ? "active" : ""}`}
+          title="点击筛选存在 P0 致命问题的项目"
+          onClick={() => {
+            setViewMode("projects");
+            setP0Only((v) => !v);
+          }}
+        >
+          <div className="tile-label">
+            <span>P0 致命问题</span>
+            <span className="kpi-badge-filter">
+              <Filter size={10} /> {p0Only ? "已筛选" : "可筛选"}
+            </span>
+          </div>
           <div className="tile-value" style={{ color: kpis.p0 > 0 ? "var(--critical)" : undefined }}>
             {kpis.p0}
           </div>
-          <div className="tile-note">其中安全类 {kpis.secP0} 个</div>
+          <div className="tile-note">
+            涉及 {kpis.p0Projects} 个项目 · 安全类 {kpis.secP0} 个
+          </div>
         </div>
-        <div className="card">
-          <div className="tile-label">P1 严重问题</div>
+        <div
+          className={`card kpi-clickable tone-warning ${p1Only ? "active" : ""}`}
+          title="点击筛选存在 P1 严重问题的项目"
+          onClick={() => {
+            setViewMode("projects");
+            setP1Only((v) => !v);
+          }}
+        >
+          <div className="tile-label">
+            <span>P1 严重问题</span>
+            <span className="kpi-badge-filter">
+              <Filter size={10} /> {p1Only ? "已筛选" : "可筛选"}
+            </span>
+          </div>
           <div className="tile-value" style={{ color: kpis.p1 > 0 ? "var(--serious)" : undefined }}>
             {kpis.p1}
           </div>
           <div className="tile-note">
-            {data?.latest_run
-              ? `最新批次 ${data.latest_run.date} (${data.latest_run.run_id})`
-              : "暂无批次记录"}
+            涉及 {kpis.p1Projects} 个项目
+            {data?.latest_run ? ` · 最新 ${data.latest_run.date}` : ""}
           </div>
         </div>
         <div
-          className="card"
-          style={{ cursor: "pointer", borderColor: staleOnly ? "var(--warning)" : undefined }}
+          className={`card kpi-clickable tone-warning ${staleOnly ? "active" : ""}`}
           title="点击筛选长期未维护项目"
           onClick={() => {
             setViewMode("projects");
             setStaleOnly((v) => !v);
           }}
         >
-          <div className="tile-label">长期未维护预警</div>
+          <div className="tile-label">
+            <span>长期未维护预警</span>
+            <span className="kpi-badge-filter">
+              <Filter size={10} /> {staleOnly ? "已筛选" : "可筛选"}
+            </span>
+          </div>
           <div
             className="tile-value"
             style={{ color: kpis.staleCrit > 0 ? "var(--critical)" : kpis.staleWarn > 0 ? "var(--warning)" : undefined }}
@@ -425,6 +471,20 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
           />
           <button
             type="button"
+            className={`weekday-btn ${p0Only ? "active" : ""}`}
+            onClick={() => setP0Only((v) => !v)}
+          >
+            仅看含 P0 ({kpis.p0Projects})
+          </button>
+          <button
+            type="button"
+            className={`weekday-btn ${p1Only ? "active" : ""}`}
+            onClick={() => setP1Only((v) => !v)}
+          >
+            仅看含 P1 ({kpis.p1Projects})
+          </button>
+          <button
+            type="button"
             className={`weekday-btn ${staleOnly ? "active" : ""}`}
             onClick={() => setStaleOnly((v) => !v)}
           >
@@ -438,36 +498,36 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
             <thead>
               <tr>
                 <th className="sortable" onClick={() => toggleSort("project_name")}>
-                  项目
+                  项目 {sortKey === "project_name" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th className="sortable" onClick={() => toggleSort("department")}>
-                  部门
+                  部门 {sortKey === "department" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th>负责人</th>
                 <th className="num sortable" onClick={() => toggleSort("total")}>
-                  总评分
+                  总评分 {sortKey === "total" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th className="num sortable" onClick={() => toggleSort("delta_total")}>
-                  较上次
+                  较上次 {sortKey === "delta_total" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th>档位</th>
                 <th className="num sortable" onClick={() => toggleSort("security")}>
-                  安全评分
+                  安全评分 {sortKey === "security" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th className="num sortable" onClick={() => toggleSort("coverage")}>
-                  覆盖率
+                  覆盖率 {sortKey === "coverage" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th className="num sortable" onClick={() => toggleSort("P0")}>
-                  P0
+                  P0 {sortKey === "P0" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th className="num sortable" onClick={() => toggleSort("P1")}>
-                  P1
+                  P1 {sortKey === "P1" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th className="num sortable" onClick={() => toggleSort("loc_total")}>
-                  代码量
+                  代码量 {sortKey === "loc_total" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th className="sortable" onClick={() => toggleSort("inactive_days")}>
-                  最后代码提交
+                  最后代码提交 {sortKey === "inactive_days" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th>最近扫描 / 提交</th>
               </tr>

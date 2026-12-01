@@ -292,27 +292,37 @@ export interface ScanTask {
   started_at: string;
   finished_at: string | null;
   returncode: number | null;
+  run_date?: string | null;
+  run_id?: string | null;
   latest_log?: string;
   logs?: string[];
 }
 
-export interface ScheduleConfig {
+export interface SchedulePlan {
+  id: string;
+  name: string;
   enabled: boolean;
   time: string;
   weekdays: number[];
   fast: boolean;
   resume: boolean;
   force_full: boolean;
+  departments: string[];
   only: string[];
-  last_triggered_slot: string | null;
-  last_triggered_at: string | null;
-  last_task_id: string | null;
-  last_error: string | null;
+  next_run_at?: string | null;
+  last_triggered_slot?: string | null;
+  last_triggered_at?: string | null;
+  last_task_id?: string | null;
+  last_error?: string | null;
 }
 
+export type ScheduleConfig = SchedulePlan;
+
 export interface ScheduleResponse {
-  schedule: ScheduleConfig;
+  plans: SchedulePlan[];
+  schedule: SchedulePlan;
   next_run_at: string | null;
+  next_plan_name?: string | null;
   server_time: string;
 }
 
@@ -369,6 +379,8 @@ export interface RunProgressItem {
 export interface LiveProgressResponse {
   active_runs: RunProgressItem[];
   latest_run: RunProgressItem | null;
+  selected_task_id?: string | null;
+  selected_run?: RunProgressItem | null;
   running_task: ScanTask | null;
   tasks: ScanTask[];
   pause_state?: PauseState;

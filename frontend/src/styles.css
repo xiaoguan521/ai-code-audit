@@ -1742,10 +1742,68 @@ tbody tr.clickable:hover {
 
 /* ==================== 项目管理易用性增强 & 确认弹窗 / Toast ==================== */
 
+.kpi-static {
+  cursor: default;
+  background: color-mix(in srgb, var(--bg-2) 55%, var(--bg-1));
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--border) 95%, transparent);
+  box-shadow: none;
+}
+
+.kpi-static .tile-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.kpi-badge-static {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-3);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-3) 10%, transparent);
+}
+
+.kpi-badge-filter {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.kpi-clickable.active .kpi-badge-filter {
+  background: var(--accent);
+  color: #fff;
+}
+
+.kpi-clickable.active.tone-warning .kpi-badge-filter {
+  background: var(--warning);
+  color: #fff;
+}
+
+.kpi-clickable.active.tone-critical .kpi-badge-filter {
+  background: var(--critical);
+  color: #fff;
+}
+
 .kpi-clickable {
   cursor: pointer;
   transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
   user-select: none;
+}
+
+.kpi-clickable .tile-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
 }
 
 .kpi-clickable:hover {

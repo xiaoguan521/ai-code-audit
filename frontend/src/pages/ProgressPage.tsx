@@ -145,28 +145,33 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
   const [expandAllOverride, setExpandAllOverride] = useState<boolean | null>(null);
 
   const [tasks, setTasks] = useState<ScanTask[]>([]);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(initialTaskId || null);
   const [activeTask, setActiveTask] = useState<ScanTask | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [draftModal, setDraftModal] = useState<{ title: string; markdown: string; filenameBase: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const selectedTaskIdRef = useRef<string | null>(initialTaskId || null);
+  selectedTaskIdRef.current = selectedTaskId;
 
-  const refreshProgress = async () => {
+  const refreshProgress = async (overrideTaskId?: string | null) => {
     setError(null);
+    const targetTid = overrideTaskId !== undefined ? overrideTaskId : selectedTaskIdRef.current;
     try {
-      const prog = await api.scanProgress();
+      const prog = await api.scanProgress(targetTid || undefined);
       setProgress(prog);
       setTasks(prog.tasks);
-      if (prog.running_task) {
-        setActiveTask((prev) =>
-          !prev || prev.task_id === prog.running_task!.task_id || prev.status !== "running"
-            ? prog.running_task
-            : prev
-        );
+      if (targetTid) {
+        if (!activeTask || activeTask.task_id !== targetTid || activeTask.status === "running") {
+          const detail = await api.scanDetail(targetTid).catch(() => null);
+          if (detail) setActiveTask(detail);
+        }
+      } else if (prog.running_task) {
+        setActiveTask(prog.running_task);
       } else if (!activeTask && prog.tasks.length > 0) {
-        const targetId = initialTaskId || prog.tasks[0].task_id;
-        const detail = await api.scanDetail(targetId).catch(() => null);
+        const firstId = prog.tasks[0].task_id;
+        const detail = await api.scanDetail(firstId).catch(() => null);
         if (detail) setActiveTask(detail);
       }
     } catch (err) {
@@ -174,13 +179,37 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
     }
   };
 
+  const handleSelectTask = async (tid: string) => {
+    setSelectedTaskId(tid);
+    selectedTaskIdRef.current = tid;
+    setProgStateFilter("");
+    setProgReasonFilter("");
+    setProgQuery("");
+    setCollapsedDepts({});
+    setExpandAllOverride(null);
+    const [detail] = await Promise.all([
+      api.scanDetail(tid).catch(() => null),
+      refreshProgress(tid),
+    ]);
+    if (detail) setActiveTask(detail);
+  };
+
+  const handleResetToLatest = async () => {
+    setSelectedTaskId(null);
+    selectedTaskIdRef.current = null;
+    setProgStateFilter("");
+    setProgReasonFilter("");
+    setProgQuery("");
+    await refreshProgress(null);
+  };
+
   useEffect(() => {
-    void refreshProgress();
+    void refreshProgress(initialTaskId || null);
   }, []);
 
   useEffect(() => {
     if (!initialTaskId) return;
-    api.scanDetail(initialTaskId).then(setActiveTask).catch(() => {});
+    void handleSelectTask(initialTaskId);
   }, [initialTaskId]);
 
   const isBusy = Boolean(
@@ -198,7 +227,7 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
       }
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [isBusy, activeTask?.task_id, activeTask?.status]);
+  }, [isBusy, activeTask?.task_id, activeTask?.status, selectedTaskId]);
 
   useEffect(() => {
     if (activeTask?.status === "running" && logBoxRef.current) {
@@ -1021,7 +1050,53 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
           </div>
         )}
 
-        {progress?.active_runs && progress.active_runs.length > 0 ? (
+        {selectedTaskId ? (
+          <>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                flexWrap: "wrap",
+                marginBottom: 8,
+                padding: "6px 10px",
+                borderRadius: 8,
+                background: "color-mix(in srgb, var(--accent) 8%, var(--bg-1))",
+                border: "1px solid color-mix(in srgb, var(--accent) 30%, var(--border))",
+                fontSize: 12.5,
+              }}
+            >
+              <span>
+                当前已联动触发记录：<code>{selectedTaskId}</code>
+                {progress?.selected_run ? (
+                  <span className="muted" style={{ marginLeft: 8 }}>
+                    （对应批次 {progress.selected_run.date} / {progress.selected_run.run_id}）
+                  </span>
+                ) : null}
+              </span>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "2px 8px", fontSize: 12 }}
+                onClick={() => void handleResetToLatest()}
+              >
+                切回最新 / 运行中
+              </button>
+            </div>
+            {progress?.selected_run ? (
+              renderProgressBlock(progress.selected_run, progress.selected_run.status === "running")
+            ) : activeTask?.task_id === selectedTaskId && activeTask.status === "running" ? (
+              <div className="sub" style={{ padding: "8px 0" }}>
+                该触发记录正在运行，正在初始化批次清册…
+              </div>
+            ) : (
+              <div className="muted" style={{ padding: "12px 0", fontSize: 13 }}>
+                该触发记录（<code>{selectedTaskId}</code>）未生成对应的批次进度清册（可能为 <code>--dry-run</code> 试运行、启动前报错或该历史批次已被删除），请在下方「实时日志」查看详细输出。
+              </div>
+            )}
+          </>
+        ) : progress?.active_runs && progress.active_runs.length > 0 ? (
           progress.active_runs.map((r) => renderProgressBlock(r, true))
         ) : runningTask ? (
           <div className="sub" style={{ padding: "8px 0" }}>
@@ -1030,7 +1105,7 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
         ) : progress?.latest_run ? (
           <>
             <div className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
-              当前无正在运行的批次，最近一次批次清册：
+              当前无正在运行的批次，默认展示最近一次批次清册（点击下方触发记录可切换查看对应批次）：
             </div>
             {renderProgressBlock(progress.latest_run, false)}
           </>
@@ -1054,8 +1129,8 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
             tasks.map((t) => (
               <div
                 key={t.task_id}
-                className={`list-item ${activeTask?.task_id === t.task_id ? "active" : ""}`}
-                onClick={() => api.scanDetail(t.task_id).then(setActiveTask).catch(() => {})}
+                className={`list-item ${(selectedTaskId || activeTask?.task_id) === t.task_id ? "active" : ""}`}
+                onClick={() => void handleSelectTask(t.task_id)}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <b>{t.task_id}</b>
@@ -1065,6 +1140,11 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
                   {t.trigger === "schedule" ? "定时触发" : "手动触发"} ·{" "}
                   {t.started_at.slice(0, 19).replace("T", " ")}
                 </div>
+                {t.run_id && (
+                  <div className="sub" style={{ fontSize: 11, marginTop: 3 }}>
+                    批次：{t.run_date || t.started_at.slice(0, 10)} / <code>{t.run_id}</code>
+                  </div>
+                )}
               </div>
             ))
           )}

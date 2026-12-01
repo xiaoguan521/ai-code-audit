@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
-import { CalendarClock, Check, Play, RefreshCw, Save, Stethoscope } from "lucide-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { CalendarClock, Check, Copy, Edit3, Play, Plus, RefreshCw, Save, Stethoscope, Trash2, X } from "lucide-react";
 import { api } from "../api";
-import type { AuthUser, CatalogProject, DoctorReport, ScheduleResponse } from "../types";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import type { AuthUser, CatalogProject, DoctorReport, SchedulePlan, ScheduleResponse } from "../types";
 
 interface Props {
   currentUser?: AuthUser | null;
@@ -24,6 +26,61 @@ const WEEKDAY_LABELS: [number, string][] = [
   [7, "周日"],
 ];
 
+const WEEKDAY_MAP: Record<number, string> = Object.fromEntries(WEEKDAY_LABELS);
+
+type PlanScopeMode = "all" | "departments" | "selected";
+
+interface PlanDraft {
+  id?: string;
+  name: string;
+  enabled: boolean;
+  time: string;
+  weekdays: number[];
+  fast: boolean;
+  resume: boolean;
+  force_full: boolean;
+  scope: PlanScopeMode;
+  departments: string[];
+  only: string[];
+}
+
+function formatWeekdaysSummary(days: number[]): string {
+  const uniq = [...new Set(days)].filter((d) => d >= 1 && d <= 7).sort((a, b) => a - b);
+  if (uniq.length === 7) return "每天";
+  if (uniq.length === 5 && uniq.every((d, i) => d === i + 1)) return "工作日（周一至周五）";
+  if (uniq.length === 2 && uniq[0] === 6 && uniq[1] === 7) return "周末（周六、周日）";
+  if (uniq.length === 0) return "未选择星期";
+  return uniq.map((d) => WEEKDAY_MAP[d] || `周${d}`).join("、");
+}
+
+interface SavePlanPayload {
+  id?: string;
+  name: string;
+  enabled: boolean;
+  time: string;
+  weekdays: number[];
+  fast: boolean;
+  resume: boolean;
+  force_full: boolean;
+  departments: string[];
+  only: string[];
+}
+
+function toSavePlanPayload(plan: SchedulePlan): SavePlanPayload {
+  return {
+    id: plan.id,
+    name: plan.name,
+    enabled: plan.enabled,
+    time: plan.time,
+    weekdays: plan.weekdays,
+    fast: plan.fast,
+    resume: plan.resume,
+    force_full: plan.force_full,
+    departments: plan.departments || [],
+    only: plan.only || [],
+  };
+}
+
 export function ConfigPage({ currentUser, onScanStarted }: Props) {
   const isAdmin = !currentUser || currentUser.role === "superadmin" || currentUser.role === "admin";
   const [projects, setProjects] = useState<CatalogProject[]>([]);
@@ -39,18 +96,34 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
   const [snapshotAt, setSnapshotAt] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  // 定时扫描配置
+  // 多条定时扫描计划
   const [schedMeta, setSchedMeta] = useState<ScheduleResponse | null>(null);
-  const [schedEnabled, setSchedEnabled] = useState(false);
-  const [schedTime, setSchedTime] = useState("02:00");
-  const [schedDays, setSchedDays] = useState<number[]>([1, 2, 3, 4, 5, 6, 7]);
-  const [schedFast, setSchedFast] = useState(true);
-  const [schedResume, setSchedResume] = useState(true);
-  const [schedForceFull, setSchedForceFull] = useState(false);
-  const [schedScope, setSchedScope] = useState<"all" | "selected">("all");
-  const [schedOnly, setSchedOnly] = useState<string[]>([]);
+  const [plans, setPlans] = useState<SchedulePlan[]>([]);
   const [savingSched, setSavingSched] = useState(false);
-  const [schedSaved, setSchedSaved] = useState(false);
+  const [schedNotice, setSchedNotice] = useState<string | null>(null);
+
+  // 计划新增 / 编辑弹窗
+  const [planModalOpen, setPlanModalOpen] = useState(false);
+  const [editingPlanId, setEditingPlanId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<PlanDraft>({
+    name: "",
+    enabled: true,
+    time: "21:30",
+    weekdays: [1],
+    fast: true,
+    resume: true,
+    force_full: false,
+    scope: "all",
+    departments: [],
+    only: [],
+  });
+  const [draftDeptFilter, setDraftDeptFilter] = useState("");
+  const [draftQuery, setDraftQuery] = useState("");
+  const [draftError, setDraftError] = useState<string | null>(null);
+
+  // 删除计划确认弹窗
+  const [deleteTarget, setDeleteTarget] = useState<SchedulePlan | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // 环境自检
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
@@ -59,15 +132,20 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
 
   const applyScheduleState = (res: ScheduleResponse) => {
     setSchedMeta(res);
-    setSchedEnabled(res.schedule.enabled);
-    setSchedTime(res.schedule.time || "02:00");
-    setSchedDays(res.schedule.weekdays?.length ? res.schedule.weekdays : [1, 2, 3, 4, 5, 6, 7]);
-    setSchedFast(Boolean(res.schedule.fast));
-    setSchedResume(Boolean(res.schedule.resume));
-    setSchedForceFull(Boolean(res.schedule.force_full));
-    const only = res.schedule.only || [];
-    setSchedOnly(only);
-    setSchedScope(only.length > 0 ? "selected" : "all");
+    if (Array.isArray(res.plans)) {
+      setPlans(res.plans);
+    } else if (res.schedule) {
+      setPlans([res.schedule]);
+    } else {
+      setPlans([]);
+    }
+  };
+
+  const flashNotice = (msg: string) => {
+    setSchedNotice(msg);
+    setTimeout(() => {
+      setSchedNotice((cur) => (cur === msg ? null : cur));
+    }, 2600);
   };
 
   const loadAll = async () => {
@@ -102,6 +180,23 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
     [projects, scanStatuses]
   );
 
+  const scannableDeptCounts = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const p of scannableProjects) {
+      const dept = (p.department || "").trim() || "未分组";
+      map[dept] = (map[dept] || 0) + 1;
+    }
+    return map;
+  }, [scannableProjects]);
+
+  const projectNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const p of projects) {
+      map[p.project_id] = p.project_name || p.project_id;
+    }
+    return map;
+  }, [projects]);
+
   const filteredProjects = useMemo(() => {
     const q = query.trim().toLowerCase();
     return projects.filter((p) => {
@@ -119,6 +214,23 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
     });
   }, [projects, deptFilter, query]);
 
+  const draftFilteredProjects = useMemo(() => {
+    const q = draftQuery.trim().toLowerCase();
+    return scannableProjects.filter((p) => {
+      const dept = (p.department || "").trim() || "未分组";
+      if (draftDeptFilter && dept !== draftDeptFilter) return false;
+      if (
+        q &&
+        !`${p.project_id} ${p.project_name} ${dept} ${p.owner || ""} ${p.branch || ""}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [scannableProjects, draftDeptFilter, draftQuery]);
+
   const toggleId = (pid: string) => {
     setSelectedIds((prev) => (prev.includes(pid) ? prev.filter((x) => x !== pid) : [...prev, pid]));
   };
@@ -135,37 +247,212 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
     }
   };
 
-  const toggleSchedDay = (day: number) => {
-    setSchedDays((prev) =>
-      prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day].sort((a, b) => a - b)
-    );
-  };
-
-  const toggleSchedProject = (pid: string) => {
-    setSchedOnly((prev) => (prev.includes(pid) ? prev.filter((x) => x !== pid) : [...prev, pid]));
-  };
-
-  const handleSaveSchedule = async () => {
+  const persistPlans = async (nextPlans: SavePlanPayload[], notice: string) => {
     setSavingSched(true);
     setError(null);
-    setSchedSaved(false);
     try {
-      const res = await api.saveSchedule({
-        enabled: schedEnabled,
-        time: schedTime,
-        weekdays: schedDays,
-        fast: schedFast,
-        resume: schedResume,
-        force_full: schedForceFull,
-        only: schedScope === "selected" ? schedOnly : [],
-      });
+      const res = await api.saveSchedule({ plans: nextPlans });
       applyScheduleState(res);
-      setSchedSaved(true);
-      setTimeout(() => setSchedSaved(false), 2200);
+      flashNotice(notice);
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存定时扫描配置失败");
+      const msg = err instanceof Error ? err.message : "保存定时扫描计划失败";
+      setError(msg);
+      throw new Error(msg);
     } finally {
       setSavingSched(false);
+    }
+  };
+
+  const openCreatePlanModal = (presetOnly?: string[]) => {
+    const usedSingleDays = new Set(
+      plans.filter((p) => (p.weekdays || []).length === 1).map((p) => p.weekdays[0])
+    );
+    const nextSuggestedDay = [1, 2, 3, 4, 5, 6, 7].find((d) => !usedSingleDays.has(d)) ?? 1;
+    const hasPreset = Boolean(presetOnly && presetOnly.length > 0);
+    setEditingPlanId(null);
+    setDraft({
+      name: hasPreset
+        ? `${WEEKDAY_MAP[nextSuggestedDay]} · 已选 ${presetOnly!.length} 个项目`
+        : `${WEEKDAY_MAP[nextSuggestedDay]}定时扫描`,
+      enabled: true,
+      time: "21:30",
+      weekdays: [nextSuggestedDay],
+      fast: true,
+      resume: true,
+      force_full: false,
+      scope: hasPreset ? "selected" : "departments",
+      departments: [],
+      only: hasPreset ? [...presetOnly!] : [],
+    });
+    setDraftDeptFilter("");
+    setDraftQuery("");
+    setDraftError(null);
+    setPlanModalOpen(true);
+  };
+
+  const openEditPlanModal = (plan: SchedulePlan) => {
+    const depts = plan.departments || [];
+    const only = plan.only || [];
+    const scope: PlanScopeMode =
+      only.length > 0 ? "selected" : depts.length > 0 ? "departments" : "all";
+    setEditingPlanId(plan.id);
+    setDraft({
+      id: plan.id,
+      name: plan.name || "定时计划",
+      enabled: Boolean(plan.enabled),
+      time: plan.time || "21:30",
+      weekdays: plan.weekdays?.length ? [...plan.weekdays] : [1, 2, 3, 4, 5, 6, 7],
+      fast: Boolean(plan.fast),
+      resume: Boolean(plan.resume),
+      force_full: Boolean(plan.force_full),
+      scope,
+      departments: [...depts],
+      only: [...only],
+    });
+    setDraftDeptFilter("");
+    setDraftQuery("");
+    setDraftError(null);
+    setPlanModalOpen(true);
+  };
+
+  const openClonePlanModal = (plan: SchedulePlan) => {
+    const depts = plan.departments || [];
+    const only = plan.only || [];
+    const scope: PlanScopeMode =
+      only.length > 0 ? "selected" : depts.length > 0 ? "departments" : "all";
+    // 单日计划复制时自动顺延至下一天（如周一 -> 周二），方便连续配置一周计划
+    let clonedDays = plan.weekdays?.length ? [...plan.weekdays] : [1];
+    let clonedName = `${plan.name || "定时计划"} (副本)`;
+    if (clonedDays.length === 1) {
+      const nextDay = (clonedDays[0] % 7) + 1;
+      clonedDays = [nextDay];
+      const oldLabel = WEEKDAY_MAP[plan.weekdays[0]];
+      const newLabel = WEEKDAY_MAP[nextDay];
+      if (oldLabel && plan.name.includes(oldLabel)) {
+        clonedName = plan.name.replace(oldLabel, newLabel);
+      } else {
+        clonedName = `${newLabel} · ${plan.name || "定时扫描"}`;
+      }
+    }
+    setEditingPlanId(null);
+    setDraft({
+      name: clonedName,
+      enabled: Boolean(plan.enabled),
+      time: plan.time || "21:30",
+      weekdays: clonedDays,
+      fast: Boolean(plan.fast),
+      resume: Boolean(plan.resume),
+      force_full: Boolean(plan.force_full),
+      scope,
+      departments: [...depts],
+      only: [...only],
+    });
+    setDraftDeptFilter("");
+    setDraftQuery("");
+    setDraftError(null);
+    setPlanModalOpen(true);
+  };
+
+  const toggleDraftDay = (day: number) => {
+    setDraft((prev) => ({
+      ...prev,
+      weekdays: prev.weekdays.includes(day)
+        ? prev.weekdays.filter((d) => d !== day)
+        : [...prev.weekdays, day].sort((a, b) => a - b),
+    }));
+  };
+
+  const toggleDraftDept = (dept: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      departments: prev.departments.includes(dept)
+        ? prev.departments.filter((d) => d !== dept)
+        : [...prev.departments, dept],
+    }));
+  };
+
+  const toggleDraftProject = (pid: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      only: prev.only.includes(pid) ? prev.only.filter((x) => x !== pid) : [...prev.only, pid],
+    }));
+  };
+
+  const toggleDraftFilteredProjects = () => {
+    const visibleIds = draftFilteredProjects.map((p) => p.project_id);
+    const allChecked = visibleIds.length > 0 && visibleIds.every((id) => draft.only.includes(id));
+    setDraft((prev) => ({
+      ...prev,
+      only: allChecked
+        ? prev.only.filter((id) => !visibleIds.includes(id))
+        : [...new Set([...prev.only, ...visibleIds])],
+    }));
+  };
+
+  const handleTogglePlanEnabled = async (plan: SchedulePlan, enabled: boolean) => {
+    const nextPlans = plans.map((p) =>
+      p.id === plan.id ? toSavePlanPayload({ ...p, enabled }) : toSavePlanPayload(p)
+    );
+    try {
+      await persistPlans(nextPlans, enabled ? `已启用「${plan.name}」` : `已停用「${plan.name}」`);
+    } catch {
+      // error already shown in top banner
+    }
+  };
+
+  const handleSaveDraftPlan = async () => {
+    setDraftError(null);
+    const name = draft.name.trim();
+    if (!name) {
+      setDraftError("请填写计划名称（例如：周一 · 人工智能部）");
+      return;
+    }
+    if (draft.enabled && draft.weekdays.length === 0) {
+      setDraftError("启用计划时请至少选择一个星期");
+      return;
+    }
+    if (draft.scope === "departments" && draft.departments.length === 0) {
+      setDraftError("请至少选择一个要扫描的部门");
+      return;
+    }
+    if (draft.scope === "selected" && draft.only.length === 0) {
+      setDraftError("请至少勾选一个要扫描的项目");
+      return;
+    }
+    const newItem = {
+      id: editingPlanId || undefined,
+      name,
+      enabled: draft.enabled,
+      time: draft.time || "21:30",
+      weekdays: draft.weekdays.length > 0 ? draft.weekdays : [1, 2, 3, 4, 5, 6, 7],
+      fast: draft.fast,
+      resume: draft.resume,
+      force_full: draft.force_full,
+      departments: draft.scope === "departments" ? draft.departments : [],
+      only: draft.scope === "selected" ? draft.only : [],
+    };
+    const nextPlans = editingPlanId
+      ? plans.map((p) => (p.id === editingPlanId ? newItem : toSavePlanPayload(p)))
+      : [...plans.map(toSavePlanPayload), newItem];
+    try {
+      await persistPlans(nextPlans, editingPlanId ? `已更新计划「${name}」` : `已新增计划「${name}」`);
+      setPlanModalOpen(false);
+    } catch (err) {
+      setDraftError(err instanceof Error ? err.message : "保存定时计划失败");
+    }
+  };
+
+  const handleConfirmDeletePlan = async () => {
+    if (!deleteTarget) return;
+    setDeleteError(null);
+    const targetName = deleteTarget.name;
+    const nextPlans = plans.filter((p) => p.id !== deleteTarget.id).map(toSavePlanPayload);
+    try {
+      await persistPlans(nextPlans, `已删除计划「${targetName}」`);
+      setDeleteTarget(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "删除计划失败");
     }
   };
 
@@ -203,6 +490,52 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
     }
   };
 
+  const enabledPlanCount = plans.filter((p) => p.enabled).length;
+
+  const renderPlanScope = (plan: SchedulePlan) => {
+    const depts = plan.departments || [];
+    const only = plan.only || [];
+    if (depts.length === 0 && only.length === 0) {
+      return (
+        <span className="chip">
+          全部在研项目（{scannableProjects.length}）
+        </span>
+      );
+    }
+    const parts: ReactNode[] = [];
+    if (depts.length > 0) {
+      const cnt = depts.reduce((sum, d) => sum + (scannableDeptCounts[d] || 0), 0);
+      parts.push(
+        <span
+          key="depts"
+          className="chip"
+          title={`按部门动态匹配在研项目：${depts.join("、")}`}
+          style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
+        >
+          部门：{depts.slice(0, 2).join("、")}
+          {depts.length > 2 ? ` 等${depts.length}个` : ""}（{cnt}项）
+        </span>
+      );
+    }
+    if (only.length > 0) {
+      const preview = only
+        .slice(0, 3)
+        .map((id) => projectNameMap[id] || id)
+        .join("、");
+      parts.push(
+        <span
+          key="only"
+          className="chip"
+          title={only.map((id) => `${projectNameMap[id] || id} (${id})`).join("\n")}
+        >
+          指定 {only.length} 个项目（{preview}
+          {only.length > 3 ? "…" : ""}）
+        </span>
+      );
+    }
+    return <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>{parts}</div>;
+  };
+
   return (
     <div style={{ display: "grid", gap: 14 }}>
       {error && (
@@ -211,148 +544,582 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
         </div>
       )}
 
-      {/* 1. 可视化定时扫描配置（仅管理员 / 超管可见） */}
+      {/* 1. 多条定时扫描计划（仅管理员 / 超管可见） */}
       {isAdmin && (
-      <div className="card">
-        <div className="card-title">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <CalendarClock size={16} /> 定时扫描配置
-          </span>
-          <span className="sub">
-            {schedMeta?.server_time ? `服务器时间：${schedMeta.server_time}` : ""}
-            {schedMeta?.next_run_at ? ` · 下次执行：${schedMeta.next_run_at}` : " · 未启用定时"}
-          </span>
-        </div>
-
-        <div className="filters">
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
-            <input
-              type="checkbox"
-              checked={schedEnabled}
-              onChange={(e) => setSchedEnabled(e.target.checked)}
-            />
-            启用自动定时扫描
-          </label>
-
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            执行时间
-            <input
-              type="time"
-              value={schedTime}
-              onChange={(e) => setSchedTime(e.target.value)}
-              style={{ width: 112 }}
-            />
-          </label>
-
-          <div className="weekday-group">
-            {WEEKDAY_LABELS.map(([num, label]) => (
+        <div className="card">
+          <div className="card-title" style={{ flexWrap: "wrap", gap: 10 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <CalendarClock size={16} /> 定时扫描计划
+              <span className="chip" style={{ fontSize: 11.5 }}>
+                已启用 {enabledPlanCount} / 共 {plans.length} 条
+              </span>
+            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginLeft: "auto" }}>
+              <span className="sub" style={{ fontSize: 12 }}>
+                {schedMeta?.server_time ? `服务器时间：${schedMeta.server_time}` : ""}
+                {schedMeta?.next_run_at
+                  ? ` · 下次执行：${schedMeta.next_run_at}${schedMeta.next_plan_name ? `（${schedMeta.next_plan_name}）` : ""}`
+                  : " · 暂无已启用计划"}
+              </span>
+              {selectedIds.length > 0 && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => openCreatePlanModal(selectedIds)}
+                  title="将下方清单中当前勾选的项目直接创建为一条定时扫描计划"
+                >
+                  <Plus size={14} /> 下方已选 ({selectedIds.length}) 建为计划
+                </button>
+              )}
               <button
-                key={num}
                 type="button"
-                className={`weekday-btn ${schedDays.includes(num) ? "active" : ""}`}
-                onClick={() => toggleSchedDay(num)}
+                className="btn btn-primary"
+                onClick={() => openCreatePlanModal()}
+                disabled={savingSched}
               >
-                {label}
+                <Plus size={14} /> 新增定时计划
               </button>
-            ))}
-            <button
-              type="button"
-              className="weekday-btn"
-              onClick={() => setSchedDays([1, 2, 3, 4, 5, 6, 7])}
+            </div>
+          </div>
+
+          {schedNotice && (
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12.5,
+                color: "var(--good)",
+                marginBottom: 10,
+              }}
             >
-              每天
-            </button>
-            <button
-              type="button"
-              className="weekday-btn"
-              onClick={() => setSchedDays([1, 2, 3, 4, 5])}
+              <Check size={14} /> {schedNotice}
+            </div>
+          )}
+
+          {plans.length === 0 ? (
+            <div
+              style={{
+                padding: "24px 16px",
+                textAlign: "center",
+                border: "1px dashed var(--border)",
+                borderRadius: 10,
+                background: "var(--bg-2)",
+                marginBottom: 10,
+              }}
             >
-              工作日
-            </button>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>暂无定时扫描计划</div>
+              <div className="muted" style={{ fontSize: 12.5, marginBottom: 12 }}>
+                可按星期拆分多条计划（例如：周一扫人工智能部、周二扫工薪研发部、周三扫核心项目等）。
+              </div>
+              <button type="button" className="btn btn-primary" onClick={() => openCreatePlanModal()}>
+                <Plus size={14} /> 新增第一条定时计划
+              </button>
+            </div>
+          ) : (
+            <div className="table-wrap" style={{ marginBottom: 10 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th style={{ width: 54 }}>启用</th>
+                    <th style={{ minWidth: 160 }}>计划名称</th>
+                    <th style={{ minWidth: 185 }}>执行时间与周期</th>
+                    <th style={{ minWidth: 210 }}>扫描范围</th>
+                    <th style={{ minWidth: 130 }}>扫描模式</th>
+                    <th style={{ minWidth: 170 }}>执行状态</th>
+                    <th style={{ width: 156, textAlign: "right" }}>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {plans.map((plan) => (
+                    <tr key={plan.id} style={{ opacity: plan.enabled ? 1 : 0.68 }}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(plan.enabled)}
+                          disabled={savingSched}
+                          aria-label={`启用或停用计划 ${plan.name}`}
+                          onChange={(e) => void handleTogglePlanEnabled(plan, e.target.checked)}
+                        />
+                      </td>
+                      <td style={{ whiteSpace: "normal" }}>
+                        <div style={{ fontWeight: 600 }}>{plan.name}</div>
+                        <div className="muted" style={{ fontSize: 11.5 }}>
+                          {plan.enabled && plan.next_run_at
+                            ? `下次：${plan.next_run_at}`
+                            : plan.enabled
+                            ? "等待下次周期"
+                            : "已停用"}
+                        </div>
+                      </td>
+                      <td style={{ whiteSpace: "normal" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span
+                            className="chip"
+                            style={{ fontWeight: 700, fontVariantNumeric: "tabular-nums" }}
+                          >
+                            {plan.time}
+                          </span>
+                          <span style={{ fontSize: 12.5 }}>{formatWeekdaysSummary(plan.weekdays || [])}</span>
+                        </div>
+                      </td>
+                      <td style={{ whiteSpace: "normal" }}>{renderPlanScope(plan)}</td>
+                      <td style={{ whiteSpace: "normal" }}>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                          {plan.fast && <span className="chip">--fast</span>}
+                          {plan.resume && <span className="chip">--resume</span>}
+                          {plan.force_full && <span className="chip">--force-full</span>}
+                          {!plan.fast && !plan.resume && !plan.force_full && (
+                            <span className="muted" style={{ fontSize: 12 }}>标准模式</span>
+                          )}
+                        </div>
+                      </td>
+                      <td style={{ whiteSpace: "normal", fontSize: 12 }}>
+                        {plan.last_triggered_at ? (
+                          <div>
+                            上次：{plan.last_triggered_at.replace("T", " ")}
+                            {plan.last_task_id && (
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                任务 {plan.last_task_id}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="muted">尚未触发</span>
+                        )}
+                        {plan.last_error && (
+                          <div style={{ color: "var(--warning)", fontSize: 11.5, marginTop: 2 }}>
+                            提示：{plan.last_error}
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                        <div style={{ display: "inline-flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() => openEditPlanModal(plan)}
+                            disabled={savingSched}
+                            title="编辑计划"
+                          >
+                            <Edit3 size={13} /> 编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() => openClonePlanModal(plan)}
+                            disabled={savingSched}
+                            title="复制计划（单日计划将自动顺延至下一天）"
+                          >
+                            <Copy size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "4px 8px", fontSize: 12, color: "var(--critical)" }}
+                            onClick={() => {
+                              setDeleteError(null);
+                              setDeleteTarget(plan);
+                            }}
+                            disabled={savingSched}
+                            title="删除计划"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="muted" style={{ fontSize: 12 }}>
+            配置持久化保存在 <code>output/state/schedule.json</code>，支持按星期、部门或指定项目保存多条独立计划（同一天有多条计划时建议错开执行时间）；需保持 <code>web</code> 容器常驻运行。
           </div>
         </div>
+      )}
 
-        <div className="filters">
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <input
-              type="checkbox"
-              checked={schedFast}
-              onChange={(e) => setSchedFast(e.target.checked)}
-            />
-            快速模式 (--fast)
-          </label>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <input
-              type="checkbox"
-              checked={schedResume}
-              onChange={(e) => {
-                setSchedResume(e.target.checked);
-                if (e.target.checked) setSchedForceFull(false);
-              }}
-            />
-            跳过无变更 (--resume)
-          </label>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <input
-              type="checkbox"
-              checked={schedForceFull}
-              onChange={(e) => {
-                setSchedForceFull(e.target.checked);
-                if (e.target.checked) setSchedResume(false);
-              }}
-            />
-            强制全量 (--force-full)
-          </label>
-
-          <select
-            value={schedScope}
-            onChange={(e) => setSchedScope(e.target.value as "all" | "selected")}
+      {/* 定时计划新增 / 编辑弹窗 */}
+      {planModalOpen &&
+        createPortal(
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="schedule-plan-modal-title"
+            onClick={() => {
+              if (!savingSched) setPlanModalOpen(false);
+            }}
           >
-            <option value="all">扫描全部在研项目</option>
-            <option value="selected">仅扫描指定项目</option>
-          </select>
+            <div
+              className="modal-dialog"
+              style={{ width: "min(760px, 94vw)", maxHeight: "90vh", overflowY: "auto" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+                <div id="schedule-plan-modal-title" style={{ fontSize: 16, fontWeight: 700, display: "flex", alignItems: "center", gap: 8 }}>
+                  <CalendarClock size={18} />
+                  {editingPlanId ? "编辑定时扫描计划" : "新增定时扫描计划"}
+                </div>
+                <button
+                  type="button"
+                  className="confirm-close-btn"
+                  aria-label="关闭弹窗"
+                  disabled={savingSched}
+                  onClick={() => setPlanModalOpen(false)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
 
-          <button
-            className="btn btn-primary"
-            style={{ marginLeft: "auto" }}
-            onClick={() => void handleSaveSchedule()}
-            disabled={savingSched}
-          >
-            {schedSaved ? <Check size={14} /> : <Save size={14} />}{" "}
-            {savingSched ? "保存中…" : schedSaved ? "已保存" : "保存定时配置"}
-          </button>
-        </div>
+              <div style={{ display: "grid", gap: 14 }}>
+                {/* 名称与启用 */}
+                <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+                  <label style={{ flex: 1, minWidth: 240, display: "grid", gap: 4, fontSize: 13 }}>
+                    <span style={{ fontWeight: 600 }}>计划名称</span>
+                    <input
+                      value={draft.name}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+                      placeholder="例如：周一 · 人工智能部扫描"
+                      maxLength={60}
+                    />
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600, marginTop: 18 }}>
+                    <input
+                      type="checkbox"
+                      checked={draft.enabled}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
+                    />
+                    保存后立即启用
+                  </label>
+                </div>
 
-        {schedScope === "selected" && (
-          <div style={{ maxHeight: 160, overflow: "auto", display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
-            {scannableProjects.map((p) => (
-              <label key={p.project_id} className="chip" style={{ cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={schedOnly.includes(p.project_id)}
-                  onChange={() => toggleSchedProject(p.project_id)}
-                />
-                {p.project_name} ({p.project_id})
-              </label>
-            ))}
-          </div>
+                {/* 执行时间与星期 */}
+                <div style={{ display: "grid", gap: 8 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>执行时间与周期</div>
+                  <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                    <input
+                      type="time"
+                      value={draft.time}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, time: e.target.value }))}
+                      style={{ width: 118 }}
+                    />
+                    <div className="weekday-group">
+                      {WEEKDAY_LABELS.map(([num, label]) => (
+                        <button
+                          key={num}
+                          type="button"
+                          className={`weekday-btn ${draft.weekdays.includes(num) ? "active" : ""}`}
+                          onClick={() => toggleDraftDay(num)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="weekday-btn"
+                        onClick={() => setDraft((prev) => ({ ...prev, weekdays: [1, 2, 3, 4, 5, 6, 7] }))}
+                      >
+                        每天
+                      </button>
+                      <button
+                        type="button"
+                        className="weekday-btn"
+                        onClick={() => setDraft((prev) => ({ ...prev, weekdays: [1, 2, 3, 4, 5] }))}
+                      >
+                        工作日
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 扫描参数 */}
+                <div style={{ display: "grid", gap: 6 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>扫描参数</div>
+                  <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 13 }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.fast}
+                        onChange={(e) => setDraft((prev) => ({ ...prev, fast: e.target.checked }))}
+                      />
+                      快速模式 (--fast)
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.resume}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            resume: e.target.checked,
+                            force_full: e.target.checked ? false : prev.force_full,
+                          }))
+                        }
+                      />
+                      跳过无变更 (--resume)
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={draft.force_full}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            force_full: e.target.checked,
+                            resume: e.target.checked ? false : prev.resume,
+                          }))
+                        }
+                      />
+                      强制全量 (--force-full)
+                    </label>
+                  </div>
+                </div>
+
+                {/* 扫描范围 */}
+                <div style={{ display: "grid", gap: 8 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>扫描内容范围</div>
+                  <div className="weekday-group">
+                    <button
+                      type="button"
+                      className={`weekday-btn ${draft.scope === "all" ? "active" : ""}`}
+                      onClick={() => setDraft((prev) => ({ ...prev, scope: "all" }))}
+                    >
+                      全部在研项目 ({scannableProjects.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`weekday-btn ${draft.scope === "departments" ? "active" : ""}`}
+                      onClick={() => setDraft((prev) => ({ ...prev, scope: "departments" }))}
+                    >
+                      按部门动态扫描 {draft.departments.length > 0 ? `(${draft.departments.length})` : ""}
+                    </button>
+                    <button
+                      type="button"
+                      className={`weekday-btn ${draft.scope === "selected" ? "active" : ""}`}
+                      onClick={() => setDraft((prev) => ({ ...prev, scope: "selected" }))}
+                    >
+                      按指定项目扫描 {draft.only.length > 0 ? `(${draft.only.length})` : ""}
+                    </button>
+                  </div>
+
+                  {draft.scope === "all" && (
+                    <div className="muted" style={{ fontSize: 12.5, padding: "8px 10px", background: "var(--bg-2)", borderRadius: 8 }}>
+                      执行时自动扫描清册中所有处于「{scanStatuses.join(" / ")}」状态的项目（当前共 {scannableProjects.length} 项）。
+                    </div>
+                  )}
+
+                  {draft.scope === "departments" && (
+                    <div style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-2)" }}>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 8 }}>
+                        {departments.map((d) => {
+                          const cnt = scannableDeptCounts[d] || 0;
+                          const checked = draft.departments.includes(d);
+                          return (
+                            <label
+                              key={d}
+                              className="chip"
+                              style={{
+                                cursor: "pointer",
+                                borderColor: checked ? "var(--accent)" : undefined,
+                                background: checked ? "color-mix(in srgb, var(--accent) 12%, transparent)" : undefined,
+                                fontWeight: checked ? 600 : 400,
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleDraftDept(d)}
+                              />
+                              {d}（{cnt}项在研）
+                            </label>
+                          );
+                        })}
+                      </div>
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        按部门动态解析：后续向所选部门新增的在研项目也会在下次定时扫描时自动纳入。
+                      </div>
+                    </div>
+                  )}
+
+                  {draft.scope === "selected" && (
+                    <div style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-2)", display: "grid", gap: 8 }}>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                        <select
+                          value={draftDeptFilter}
+                          onChange={(e) => setDraftDeptFilter(e.target.value)}
+                          style={{ maxWidth: 180 }}
+                        >
+                          <option value="">全部部门</option>
+                          {departments.map((d) => (
+                            <option key={d} value={d}>
+                              {d}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          placeholder="搜索项目名 / ID / 负责人"
+                          value={draftQuery}
+                          onChange={(e) => setDraftQuery(e.target.value)}
+                          style={{ flex: 1, minWidth: 160 }}
+                        />
+                        <button type="button" className="btn" style={{ padding: "4px 8px", fontSize: 12 }} onClick={toggleDraftFilteredProjects}>
+                          全选/取消筛选
+                        </button>
+                        {selectedIds.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() =>
+                              setDraft((prev) => ({
+                                ...prev,
+                                only: [...new Set([...prev.only, ...selectedIds])],
+                              }))
+                            }
+                          >
+                            + 带入下方已选 ({selectedIds.length})
+                          </button>
+                        )}
+                        {draft.only.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "4px 8px", fontSize: 12 }}
+                            onClick={() => setDraft((prev) => ({ ...prev, only: [] }))}
+                          >
+                            清空 ({draft.only.length})
+                          </button>
+                        )}
+                      </div>
+
+                      <div
+                        style={{
+                          maxHeight: 220,
+                          overflowY: "auto",
+                          border: "1px solid var(--border)",
+                          borderRadius: 6,
+                          background: "var(--card-bg)",
+                          padding: 6,
+                          display: "grid",
+                          gap: 4,
+                        }}
+                      >
+                        {draftFilteredProjects.map((p) => {
+                          const checked = draft.only.includes(p.project_id);
+                          return (
+                            <label
+                              key={p.project_id}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 8,
+                                padding: "5px 8px",
+                                borderRadius: 6,
+                                cursor: "pointer",
+                                background: checked ? "color-mix(in srgb, var(--accent) 8%, transparent)" : "transparent",
+                                fontSize: 12.5,
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleDraftProject(p.project_id)}
+                              />
+                              <span style={{ fontWeight: 600, flex: 1, minWidth: 0 }}>
+                                {p.project_name}
+                                <span className="muted" style={{ fontWeight: 400, fontSize: 11.5, marginLeft: 6 }}>
+                                  {p.project_id}
+                                </span>
+                              </span>
+                              <span className="muted" style={{ fontSize: 11.5, whiteSpace: "nowrap" }}>
+                                {p.department || "未分组"} · {p.owner || "—"}
+                              </span>
+                            </label>
+                          );
+                        })}
+                        {draftFilteredProjects.length === 0 && (
+                          <div className="muted" style={{ textAlign: "center", padding: 16, fontSize: 12.5 }}>
+                            没有符合条件的在研项目
+                          </div>
+                        )}
+                      </div>
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        当前已选 <b>{draft.only.length}</b> 个项目（筛选显示 {draftFilteredProjects.length} / {scannableProjects.length} 个在研项目）
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {draftError && (
+                  <div
+                    style={{
+                      fontSize: 12.5,
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: "1px solid var(--critical)",
+                      background: "color-mix(in srgb, var(--critical) 10%, transparent)",
+                      color: "var(--critical)",
+                    }}
+                  >
+                    {draftError}
+                  </div>
+                )}
+
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={savingSched}
+                    onClick={() => setPlanModalOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={savingSched}
+                    onClick={() => void handleSaveDraftPlan()}
+                  >
+                    <Save size={14} /> {savingSched ? "保存中…" : "保存计划"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body
         )}
 
-        <div className="muted" style={{ fontSize: 12 }}>
-          配置持久化保存在 <code>output/state/schedule.json</code>，需保持 <code>web</code> 容器常驻运行。
-          {schedMeta?.schedule.last_triggered_at && (
-            <span>
-              {" "}
-              · 上次定时触发：{schedMeta.schedule.last_triggered_at.replace("T", " ")}
-              {schedMeta.schedule.last_task_id ? `（任务 ${schedMeta.schedule.last_task_id}）` : ""}
-            </span>
-          )}
-          {schedMeta?.schedule.last_error && (
-            <span style={{ color: "var(--warning)" }}> · 提示：{schedMeta.schedule.last_error}</span>
-          )}
-        </div>
-      </div>
-      )}
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        tone="danger"
+        title={`删除定时计划「${deleteTarget?.name || ""}」`}
+        description="删除后该定时计划将不再自动触发扫描，历史已生成的批次与报告不受影响。"
+        previewItems={
+          deleteTarget
+            ? [
+                `执行时间：${deleteTarget.time} · ${formatWeekdaysSummary(deleteTarget.weekdays || [])}`,
+                deleteTarget.departments?.length
+                  ? `部门：${deleteTarget.departments.join("、")}`
+                  : deleteTarget.only?.length
+                  ? `指定项目：${deleteTarget.only.length} 项`
+                  : "扫描范围：全部在研项目",
+              ]
+            : undefined
+        }
+        error={deleteError}
+        confirmLabel="确认删除"
+        busy={savingSched}
+        onConfirm={() => void handleConfirmDeletePlan()}
+        onCancel={() => {
+          setDeleteTarget(null);
+          setDeleteError(null);
+        }}
+      />
 
       {/* 2. 项目清单与手动触发 + 环境自检 */}
       <div className="card">

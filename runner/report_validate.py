@@ -27,7 +27,7 @@ CHINESE_RESULT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("通过", "符合", "达标", "正常"), "PASS"),
 )
 ITEM_ID_RE = re.compile(r"\b(\d+\.\d+)\b")
-ITEM_ID_HEAD_RE = re.compile(r"^(\d+\.\d+)(?:\s|$|[:：、\-—（(])")
+ITEM_ID_HEAD_RE = re.compile(r"^([1-8]\.(?:10|[1-9]))(?:\s|$|[:：、\-—（(])")
 ITEM_LINE_RE = re.compile(r"^\s*(?:[-*+]|\#{2,6})\s*[*_`]*([1-8]\.\d{1,2})(?:\s|[:：、\-—（(]|$)(.+)")
 REF_RE = re.compile(r"([\w./-]+):(\d+)(?:-(\d+))?")
 LEVEL_RE = re.compile(r"\b(P[0-3])\b")
@@ -41,13 +41,13 @@ ITEM_SECTION_KEYWORDS: tuple[str, ...] = (
     "分维度检查", "64 项", "64项", "检查结论", "检查结果", "逐项检查",
 )
 OVERVIEW_SECTION_KEYWORDS: tuple[str, ...] = (
-    "评分总览", "维度评分", "得分总览", "质量评分", "八维得分", "八维评分",
+    "评分总览", "维度评分", "维度得分", "得分总览", "质量评分", "八维得分", "八维评分",
 )
 ISSUE_SECTION_KEYWORDS: tuple[str, ...] = (
     "风险问题清单", "高危与重点问题", "重点风险问题", "问题清单",
 )
 SKIP_FALLBACK_SECTION_KEYWORDS: tuple[str, ...] = (
-    "评分总览", "维度评分", "得分总览", "风险问题清单", "问题清单", "待补充信息",
+    *OVERVIEW_SECTION_KEYWORDS, "风险问题清单", "问题清单", "待补充信息",
 )
 MAX_PROBLEMS = 30
 DIMENSION_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -368,6 +368,64 @@ def _match_dimension_id(cell: str) -> str | None:
     return None
 
 
+NON_SCORE_HEADER_KEYWORDS: tuple[str, ...] = (
+    "权重", "加权", "说明", "依据", "理由", "原因", "扣分", "建议", "结论", "风险",
+)
+
+
+def normalize_score(value, raw_text: str = "") -> float | None:
+    """将任意原始分值规范化到 0.0–10.0 区间；无法合理归一的异常大值/负值返回 None。
+
+    兼容规则：
+    - [0, 10]：合法 10 分制分数，保留原始精度（最多 2 位小数）。
+    - (10, 100]：仅当原文明确声明百分制（`/100`、`百分制`）或分值 >= 20（如 25/69/83/100）时
+      按百分制除以 10 归一；对于 (10, 20) 且无百分制标注的模糊越界值（如模型算错的 10.5/12），
+      不强行折算以免把高分误变成 1 分，直接视为无效返回 None。
+    - < 0 或 > 100（如误抓的算式分子 720、加权得分 127.5、年份 2026）：直接返回 None。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if num != num or num in (float("inf"), float("-inf")):  # NaN / Inf
+        return None
+    if num < 0.0:
+        return None
+    raw = str(raw_text or "")
+    explicit_100 = bool(re.search(r"/\s*100\b|百分制", raw))
+    if num <= 10.0:
+        if explicit_100 and num > 0 and len(raw) <= 40:
+            # 极少数单格“9 / 100”情况
+            return round(num / 10.0, 1)
+        return round(num, 2)
+    if num <= 100.0 and (explicit_100 or num >= 20.0):
+        return round(num / 10.0, 1)
+    return None
+
+
+def _extract_cell_score(score_cell: str) -> tuple[float | None, bool]:
+    """从总览表得分单元格提取规范化后的 0–10 分值；返回 (score, had_invalid_number)。"""
+    cleaned = _strip_md(score_cell)
+    if not cleaned or re.search(r"暂不评分|证据不足|n/a|—|-$", cleaned, re.IGNORECASE):
+        return None, False
+    # 优先识别显式分数写法：如 "8.2 / 10"、"78 / 100"
+    m_ten = re.search(r"(\d+(?:\.\d+)?)\s*/\s*10\b(?!\d)", cleaned)
+    if m_ten:
+        val = normalize_score(m_ten.group(1), raw_text="")
+        return val, (val is None)
+    m_hun = re.search(r"(\d+(?:\.\d+)?)\s*/\s*100\b", cleaned)
+    if m_hun:
+        val = normalize_score(m_hun.group(1), raw_text="/100")
+        return val, (val is None)
+    number = re.search(r"-?\d+(?:\.\d+)?", cleaned)
+    if not number:
+        return None, False
+    val = normalize_score(number.group(0), raw_text=cleaned)
+    return val, (val is None)
+
+
 def _parse_overview(text: str) -> tuple[dict[str, dict], list[str]]:
     """解析“评分总览”小节（按表头动态定位维度/得分/覆盖率/计数列，兼容含权重列、拆分计数列、精简 2-3 列表）。"""
     lines = _find_section_any(text, OVERVIEW_SECTION_KEYWORDS)
@@ -377,10 +435,27 @@ def _parse_overview(text: str) -> tuple[dict[str, dict], list[str]]:
     norm_header = [_strip_md(h) for h in (header or [])]
     dim_col = next((i for i, h in enumerate(norm_header) if "维度" in h), 0)
     weight_cols = {i for i, h in enumerate(norm_header) if "权重" in h}
+    # 优先匹配纯粹的得分列，避开“加权得分”“评分说明”“评分依据”等非单维得分列
     score_col = next(
-        (i for i, h in enumerate(norm_header) if i != dim_col and any(k in h for k in ("得分", "评分", "分数", "维度分"))),
+        (
+            i for i, h in enumerate(norm_header)
+            if i != dim_col
+            and any(k in h for k in ("得分", "评分", "分数", "维度分"))
+            and not any(bad in h for bad in NON_SCORE_HEADER_KEYWORDS)
+        ),
         None,
     )
+    if score_col is None:
+        score_col = next(
+            (
+                i for i, h in enumerate(norm_header)
+                if i != dim_col
+                and i not in weight_cols
+                and any(k in h for k in ("得分", "评分", "分数", "维度分"))
+                and "加权" not in h
+            ),
+            None,
+        )
     if score_col is None:
         score_col = next((i for i in range(len(norm_header)) if i != dim_col and i not in weight_cols), 1)
     coverage_col = next(
@@ -429,12 +504,10 @@ def _parse_overview(text: str) -> tuple[dict[str, dict], list[str]]:
         if re.search(r"暂不评分|证据不足|n/a|—|-$", score_cell, re.IGNORECASE):
             score = None
         else:
-            number = re.search(r"\d+(?:\.\d+)?", score_cell)
-            score = float(number.group(0)) if number else None
-            if score is not None and 10.0 < score <= 100.0:
-                # 兼容偶发 100 分制输出（如 69 / 83 / 25），自动归一为 10 分制
-                score = round(score / 10.0, 1)
-            if score is None:
+            score, invalid_num = _extract_cell_score(score_cell)
+            if invalid_num:
+                problems.append(f"维度 {dim} 的得分超出有效范围（0–10）：{score_cell!r}")
+            elif score is None:
                 problems.append(f"维度 {dim} 的得分无法识别")
 
         coverage: float | None = None
@@ -488,27 +561,48 @@ def _parse_declaration(text: str, keywords: tuple[str, ...], formula_tail: bool 
     先在“评分总览”小节内找（SKILL §11 要求总分算式写在总览表后）；
     小节内找不到时，在全文里取最后一次出现——执行摘要里常先回顾上次
     分数（“上次总评分 7.0，本次总评分 6.6”），取第一次会误读成上次分数。
-    formula_tail 只用于总分：算式尾部形式
-    “项目评分 = (...) / (...) = 6.6（基于 N/8 个维度）”。
+    formula_tail 只用于总分：优先匹配算式尾部最终结果（例如
+    “项目评分 = 720 / 100 = 7.2”或“项目评分 = (...) / (...) = 6.6（基于 N/8 个维度）”），
+    防止把算式左侧分子（如 720）误当成总分。
     """
     def pattern(keyword: str) -> str:
-        return rf"{re.escape(keyword)}\s*[=：:﹕]?\s*(\d+(?:\.\d+)?|n/a|暂不评分)"
+        # 跳过“100分制”/“10分制”前缀以及后接算术式“/ 100 =”的分子
+        return (
+            rf"{re.escape(keyword)}\s*[=：:﹕]?\s*"
+            rf"(n/a|暂不评分|\d+(?:\.\d+)?(?!\s*分制)(?!\s*[/÷×*+-]\s*\d+(?:\.\d+)?\s*=))"
+        )
+
+    def formula_tail_in(scope: str) -> list[str]:
+        found: list[str] = []
+        # 1. 算式尾部带“（基于 N/8”
+        for m in re.finditer(r"=\s*(\d+(?:\.\d+)?)\s*(?:分|/\s*10\b)?\s*[（(]\s*基于", scope):
+            found.append(m.group(1))
+        if found:
+            return found
+        # 2. 含关键字且含多重等号的行（如“项目评分 = 720 / 100 = 7.2”）取最后一个等号后的数字
+        for line in scope.splitlines():
+            if not any(kw in line for kw in keywords):
+                continue
+            eq_nums = re.findall(r"=\s*(\d+(?:\.\d+)?)\b(?!\s*[/÷×*+-])", line)
+            if len(eq_nums) >= 1 and line.count("=") >= 2:
+                found.append(eq_nums[-1])
+        return found
 
     overview_text = "\n".join(_find_section_any(text, OVERVIEW_SECTION_KEYWORDS))
+    if formula_tail:
+        tail_hits = formula_tail_in(overview_text)
+        if tail_hits:
+            return tail_hits[-1]
     for keyword in keywords:
         match = re.search(pattern(keyword), overview_text, re.IGNORECASE)
         if match:
             return match.group(1)
     if formula_tail:
-        match = re.search(r"=\s*(\d+(?:\.\d+)?)\s*（基于", overview_text)
-        if match:
-            return match.group(1)
+        tail_hits = formula_tail_in(text)
+        if tail_hits:
+            return tail_hits[-1]
     for keyword in keywords:
         matches = list(re.finditer(pattern(keyword), text, re.IGNORECASE))
-        if matches:
-            return matches[-1].group(1)
-    if formula_tail:
-        matches = list(re.finditer(r"=\s*(\d+(?:\.\d+)?)\s*（基于", text))
         if matches:
             return matches[-1].group(1)
     return None
@@ -656,27 +750,38 @@ def validate_report(text: str, repo: Path, checklist: dict, weights: dict,
     else:
         problems.append("未解析出任何检查项")
         if overview:
-            scored_dims = {did: d["score"] for did, d in overview.items() if d.get("score") is not None}
-            total_declared = _parse_declaration(text, ("总评分", "项目评分"), formula_tail=True)
+            scored_dims = {
+                did: norm
+                for did, d in overview.items()
+                if (norm := normalize_score(d.get("score"))) is not None
+            }
+            # 优先使用已校验的维度分按权重加权计算总分（数学上严格锁定在 0–10）
             total_val: float | None = None
-            if total_declared and total_declared.lower() not in ("n/a", "暂不评分"):
-                try:
-                    total_val = round(float(total_declared), 2)
-                except ValueError:
-                    total_val = None
-            if total_val is None and len(scored_dims) >= scoring.MIN_SCORED_DIMENSIONS:
+            if len(scored_dims) >= scoring.MIN_SCORED_DIMENSIONS:
                 w_sum = sum(weights.get(did, 0.0) for did in scored_dims)
                 if w_sum > 0:
                     total_val = round(sum(scored_dims[did] * weights.get(did, 0.0) for did in scored_dims) / w_sum, 1)
+            total_declared = _parse_declaration(text, ("总评分", "项目评分"), formula_tail=True)
+            if total_declared and total_declared.lower() not in ("n/a", "暂不评分"):
+                norm_total = normalize_score(total_declared)
+                if norm_total is None:
+                    problems.append(f"项目总分声明超出有效范围（0–10）：{total_declared}")
+                elif total_val is None:
+                    total_val = norm_total
+
+            # 安全分优先采用维度 6（安全性）已校验得分，缺失时再回退规范化后的声明值
+            sec_val: float | None = scored_dims.get("6")
             sec_declared = _parse_declaration(text, ("安全评分",))
-            sec_val: float | None = None
             if sec_declared and sec_declared.lower() not in ("n/a", "暂不评分"):
-                try:
-                    sec_val = round(float(sec_declared), 2)
-                except ValueError:
-                    sec_val = None
-            if sec_val is None and "6" in scored_dims:
-                sec_val = scored_dims["6"]
+                norm_sec = normalize_score(sec_declared)
+                if norm_sec is None:
+                    problems.append(f"安全评分声明超出有效范围（0–10）：{sec_declared}")
+                elif sec_val is None:
+                    sec_val = norm_sec
+
+            # 兜底硬约束：绝不产出超出 [0, 10] 的异常分
+            total_val = normalize_score(total_val)
+            sec_val = normalize_score(sec_val)
             cov_vals = [d["coverage"] for d in overview.values() if d.get("coverage") is not None]
             avg_cov = round(sum(cov_vals) / len(cov_vals) / 100.0, 3) if cov_vals else None
             scores = {
