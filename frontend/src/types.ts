@@ -221,13 +221,28 @@ export interface ReportIssue {
 }
 
 export interface ReportResponse {
-  type: "project" | "summary";
+  type: "project" | "summary" | "filtered";
   date: string;
   run_id: string;
-  project_id?: string;
+  project_id?: string | null;
+  level_group?: string;
+  level_label?: string;
+  project_query?: string;
+  project_count?: number;
+  matched_project_count?: number;
+  issue_count?: number;
   markdown: string;
   dimensions?: ReportDimension[];
-  issues?: ReportIssue[];
+  issues?: Array<
+    ReportIssue & {
+      project_id?: string;
+      project_name?: string;
+      department?: string;
+      owner?: string;
+      dimension?: string;
+      item_name?: string;
+    }
+  >;
   issue_counts?: Record<string, number>;
   effective_issue_counts?: Record<string, number>;
   triage_summary?: {
@@ -326,9 +341,21 @@ export interface SchedulePlan {
 
 export type ScheduleConfig = SchedulePlan;
 
+export interface AutoStopConfig {
+  enabled: boolean;
+  time: string;
+  weekdays: number[];
+  next_stop_at?: string | null;
+  last_triggered_slot?: string | null;
+  last_triggered_at?: string | null;
+  last_stopped_tasks?: string[];
+  last_note?: string | null;
+}
+
 export interface ScheduleResponse {
   plans: SchedulePlan[];
   schedule: SchedulePlan;
+  auto_stop?: AutoStopConfig;
   next_run_at: string | null;
   next_plan_name?: string | null;
   server_time: string;
@@ -438,6 +465,53 @@ export interface OpsModelConfig {
   DEEPSEEK_API_KEY_SET: boolean;
   DEEPSEEK_API_KEY_MASKED: string;
   extra_env: Record<string, string>;
+}
+
+export interface LedgerEntry {
+  id: number;
+  batch_key: string;
+  run_date: string;
+  run_id: string;
+  project_id: string;
+  project_name: string;
+  department: string;
+  owner: string;
+  dimension: string;
+  item_id: string;
+  item_name: string;
+  level: string;
+  issue_id: string;
+  title: string;
+  detail: string;
+  fingerprint: string;
+  need_fix: "是" | "否" | string;
+  planned_due_date: string;
+  is_fixed: "是" | "否" | string;
+  actual_fix_date: string;
+  remark: string;
+  updated_by: string;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface LedgerResponse {
+  items: LedgerEntry[];
+  summary: {
+    total: number;
+    p0: number;
+    p1: number;
+    p2_p3: number;
+    fixed: number;
+    unfixed: number;
+    overdue: number;
+  };
+  filter_options: {
+    batches: string[];
+    projects: Array<{ project_id: string; project_name: string }>;
+    dimensions: string[];
+    items: Array<{ item_id: string; item_name: string }>;
+  };
+  today: string;
 }
 
 export interface OpsRuntimeConfig {

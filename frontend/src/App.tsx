@@ -2,6 +2,7 @@ import { FormEvent, ReactNode, useEffect, useState } from "react";
 import {
   Activity,
   BarChart3,
+  ClipboardList,
   FileText,
   FolderGit2,
   History,
@@ -26,6 +27,7 @@ import { NeuralBackdrop } from "./components/NeuralBackdrop";
 import { ProfileModal } from "./components/ProfileModal";
 import { ConfigPage } from "./pages/ConfigPage";
 import { DashboardPage } from "./pages/DashboardPage";
+import { LedgerPage } from "./pages/LedgerPage";
 import { OpsConfigPage } from "./pages/OpsConfigPage";
 import { ProgressPage } from "./pages/ProgressPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
@@ -35,7 +37,7 @@ import { RunsPage } from "./pages/RunsPage";
 import { UsersPage } from "./pages/UsersPage";
 import type { AuthUser, OverviewResponse } from "./types";
 
-type Page = "dashboard" | "progress" | "runs" | "reports" | "projects" | "prompts" | "config" | "users" | "ops";
+type Page = "dashboard" | "progress" | "runs" | "reports" | "ledger" | "projects" | "prompts" | "config" | "users" | "ops";
 type ReportTarget = { date: string; runId: string; target: string };
 
 const ROLE_BADGE: Record<AuthUser["role"], string> = {
@@ -51,6 +53,7 @@ function parseHash(): { page: Page; reportTarget: ReportTarget | null } {
   if (pathPart === "progress" || pathPart === "scans") page = "progress";
   else if (pathPart === "runs") page = "runs";
   else if (pathPart === "reports") page = "reports";
+  else if (pathPart === "ledger") page = "ledger";
   else if (pathPart === "projects") page = "projects";
   else if (pathPart === "prompts") page = "prompts";
   else if (pathPart === "config") page = "config";
@@ -251,7 +254,8 @@ export function App() {
         { id: "dashboard", label: "质量看板", desc: "八维评分趋势与长期未维护预警", icon: <BarChart3 size={16} /> },
         { id: "progress", label: "实时进度", desc: "扫描队列监控、暂停与继续控制", icon: <Activity size={16} /> },
         { id: "runs", label: "批次记录", desc: "历史批次清册、导出与结果邮件通知", icon: <History size={16} /> },
-        { id: "reports", label: "报告阅读", desc: "单项目八性报告与管理层汇总阅读", icon: <FileText size={16} /> },
+        { id: "reports", label: "报告阅读", desc: "按批次/等级/项目筛选与导出审查报告", icon: <FileText size={16} /> },
+        { id: "ledger", label: "检查台账", desc: "代码检查记录台账、整改期限跟踪与导出", icon: <ClipboardList size={16} /> },
       ],
     },
     {
@@ -440,6 +444,9 @@ export function App() {
               initialTarget={reportTarget}
               onTargetChange={setReportTarget}
             />
+          )}
+          {page === "ledger" && (
+            <LedgerPage currentUser={currentUser} onOpenReport={openReport} />
           )}
           {page === "projects" && (
             <ProjectsPage

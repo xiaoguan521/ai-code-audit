@@ -96,9 +96,12 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
   const [snapshotAt, setSnapshotAt] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  // 多条定时扫描计划
+  // 多条定时扫描计划 + 工作时间自动停止
   const [schedMeta, setSchedMeta] = useState<ScheduleResponse | null>(null);
   const [plans, setPlans] = useState<SchedulePlan[]>([]);
+  const [autoStopEnabled, setAutoStopEnabled] = useState(true);
+  const [autoStopTime, setAutoStopTime] = useState("08:30");
+  const [autoStopDays, setAutoStopDays] = useState<number[]>([1, 2, 3, 4, 5]);
   const [savingSched, setSavingSched] = useState(false);
   const [schedNotice, setSchedNotice] = useState<string | null>(null);
 
@@ -138,6 +141,41 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
       setPlans([res.schedule]);
     } else {
       setPlans([]);
+    }
+    if (res.auto_stop) {
+      setAutoStopEnabled(Boolean(res.auto_stop.enabled));
+      setAutoStopTime(res.auto_stop.time || "08:30");
+      setAutoStopDays(res.auto_stop.weekdays?.length ? res.auto_stop.weekdays : [1, 2, 3, 4, 5]);
+    }
+  };
+
+  const toggleAutoStopDay = (day: number) => {
+    setAutoStopDays((prev) =>
+      prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day].sort((a, b) => a - b)
+    );
+  };
+
+  const handleSaveAutoStop = async () => {
+    setSavingSched(true);
+    setError(null);
+    try {
+      const res = await api.saveSchedule({
+        auto_stop: {
+          enabled: autoStopEnabled,
+          time: autoStopTime || "08:30",
+          weekdays: autoStopDays.length > 0 ? autoStopDays : [1, 2, 3, 4, 5],
+        },
+      });
+      applyScheduleState(res);
+      flashNotice(
+        autoStopEnabled
+          ? `已保存自动停止策略：${formatWeekdaysSummary(autoStopDays)} ${autoStopTime || "08:30"} 自动终止未完成扫描`
+          : "已停用工作时间自动停止策略"
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存自动停止策略失败");
+    } finally {
+      setSavingSched(false);
     }
   };
 
@@ -736,6 +774,92 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
               </table>
             </div>
           )}
+
+          {/* 工作时间自动停止策略（默认工作日 08:30 自动终止未完成扫描并保留已完成报告） */}
+          <div
+            style={{
+              marginTop: 12,
+              marginBottom: 10,
+              padding: "10px 12px",
+              borderRadius: 10,
+              border: "1px solid var(--border)",
+              background: "var(--bg-2)",
+              display: "grid",
+              gap: 8,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={autoStopEnabled}
+                  onChange={(e) => setAutoStopEnabled(e.target.checked)}
+                />
+                工作时间自动停止检查（避免白天占用算力）
+              </label>
+              <span className="sub" style={{ fontSize: 12 }}>
+                {schedMeta?.auto_stop?.enabled && schedMeta?.auto_stop?.next_stop_at
+                  ? `下次自动停止：${schedMeta.auto_stop.next_stop_at}`
+                  : "当前未启用自动停止"}
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+                截止时间
+                <input
+                  type="time"
+                  value={autoStopTime}
+                  onChange={(e) => setAutoStopTime(e.target.value)}
+                  style={{ width: 112 }}
+                />
+              </label>
+              <div className="weekday-group">
+                {WEEKDAY_LABELS.map(([num, label]) => (
+                  <button
+                    key={num}
+                    type="button"
+                    className={`weekday-btn ${autoStopDays.includes(num) ? "active" : ""}`}
+                    onClick={() => toggleAutoStopDay(num)}
+                  >
+                    {label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="weekday-btn"
+                  onClick={() => setAutoStopDays([1, 2, 3, 4, 5])}
+                >
+                  工作日
+                </button>
+                <button
+                  type="button"
+                  className="weekday-btn"
+                  onClick={() => setAutoStopDays([1, 2, 3, 4, 5, 6, 7])}
+                >
+                  每天
+                </button>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ marginLeft: "auto", padding: "5px 12px", fontSize: 12 }}
+                disabled={savingSched}
+                onClick={() => void handleSaveAutoStop()}
+              >
+                <Save size={13} /> 保存自动停止设置
+              </button>
+            </div>
+            <div className="muted" style={{ fontSize: 12 }}>
+              到达截止时间若仍有扫描未结束，系统将自动终止任务、保留已完成项目的审查报告；晚间定时扫描开启 <code>--resume</code> 时将自动跳过已完成项目并续扫剩余项目。
+              {schedMeta?.auto_stop?.last_triggered_at && (
+                <span>
+                  {" "}
+                  · 上次巡检：{schedMeta.auto_stop.last_triggered_at.replace("T", " ")}
+                  {schedMeta.auto_stop.last_note ? `（${schedMeta.auto_stop.last_note}）` : ""}
+                </span>
+              )}
+            </div>
+          </div>
 
           <div className="muted" style={{ fontSize: 12 }}>
             配置持久化保存在 <code>output/state/schedule.json</code>，支持按星期、部门或指定项目保存多条独立计划（同一天有多条计划时建议错开执行时间）；需保持 <code>web</code> 容器常驻运行。

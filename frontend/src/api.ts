@@ -7,6 +7,8 @@ import type {
   EmailLogEntry,
   GitCredentialItem,
   GitProbeResult,
+  LedgerEntry,
+  LedgerResponse,
   LiveProgressResponse,
   ModelTestResult,
   OpsConfigResponse,
@@ -185,6 +187,58 @@ export const api = {
     request<ReportResponse>(
       `/api/reports/${encodeURIComponent(date)}/${encodeURIComponent(runId)}/${encodeURIComponent(target)}`
     ),
+  filteredBatchReport: (
+    date: string,
+    runId: string,
+    params: { level?: string; project_id?: string; q?: string }
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.level) sp.set("level", params.level);
+    if (params.project_id) sp.set("project_id", params.project_id);
+    if (params.q) sp.set("q", params.q);
+    const qs = sp.toString();
+    return request<ReportResponse>(
+      `/api/reports/${encodeURIComponent(date)}/${encodeURIComponent(runId)}/_filtered${qs ? `?${qs}` : ""}`
+    );
+  },
+  downloadFilteredBatchReportDocx: async (
+    date: string,
+    runId: string,
+    params: { level?: string; project_id?: string; q?: string }
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.level) sp.set("level", params.level);
+    if (params.project_id) sp.set("project_id", params.project_id);
+    if (params.q) sp.set("q", params.q);
+    const qs = sp.toString();
+    const url = `/api/reports/${encodeURIComponent(date)}/${encodeURIComponent(runId)}/_filtered/docx${qs ? `?${qs}` : ""}`;
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const err = await res.json();
+        if (err?.error) msg = err.error;
+      } catch {
+        // ignore
+      }
+      if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const suffixParts = [date, runId];
+    if (params.project_id) suffixParts.push(params.project_id);
+    else if (params.q) suffixParts.push(params.q.slice(0, 20));
+    if (params.level) suffixParts.push(params.level.replace("_", "-"));
+    const fname = `AI代码质量审查报告_${suffixParts.join("_")}.docx`;
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+  },
   projects: () =>
     request<{ projects: CatalogProject[]; stale_thresholds?: StaleThresholds; scan_statuses?: string[] }>(
       "/api/projects"
@@ -275,6 +329,72 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  ledger: (params?: Record<string, string | boolean | undefined>) => {
+    const sp = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v === undefined || v === "" || v === false) continue;
+        sp.set(k, v === true ? "1" : String(v));
+      }
+    }
+    const qs = sp.toString();
+    return request<LedgerResponse>(`/api/ledger${qs ? `?${qs}` : ""}`);
+  },
+  syncLedger: () =>
+    request<{ synced_batches: number; inserted: number; inherited: number; updated: number }>("/api/ledger/sync", {
+      method: "POST",
+    }),
+  updateLedgerEntry: (
+    id: number,
+    payload: {
+      need_fix?: string;
+      planned_due_date?: string;
+      is_fixed?: string;
+      actual_fix_date?: string;
+      remark?: string;
+    }
+  ) =>
+    request<{ item: LedgerEntry }>(`/api/ledger/${id}/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  downloadLedgerExport: async (
+    format: "xlsx" | "csv",
+    params?: Record<string, string | boolean | undefined>
+  ) => {
+    const sp = new URLSearchParams({ format });
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v === undefined || v === "" || v === false) continue;
+        sp.set(k, v === true ? "1" : String(v));
+      }
+    }
+    const url = `/api/ledger/export?${sp.toString()}`;
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (!res.ok) {
+      let msg = `导出台账失败 (HTTP ${res.status})`;
+      try {
+        const err = await res.json();
+        if (err?.error) msg = err.error;
+      } catch {
+        // ignore
+      }
+      if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
+      throw new Error(msg);
+    }
+    const today = new Date().toISOString().slice(0, 10);
+    const fname = `代码检查记录台账_${today}.${format}`;
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+  },
   opsStorage: () => request<StorageOverview>("/api/ops/storage"),
   opsStorageCleanup: (payload: {
     action: "clean_inactive_repos" | "prune_runs" | "save_policy";
@@ -460,28 +580,33 @@ export const api = {
   saveSchedule: (
     payload:
       | {
-          plans: Array<{
-            id?: string;
-            name: string;
-            enabled: boolean;
-            time: string;
-            weekdays: number[];
-            fast: boolean;
-            resume: boolean;
-            force_full: boolean;
-            departments: string[];
-            only: string[];
-          }>;
-        }
-      | {
+        plans?: Array<{
+          id?: string;
+          name: string;
           enabled: boolean;
           time: string;
           weekdays: number[];
           fast: boolean;
           resume: boolean;
           force_full: boolean;
+          departments: string[];
           only: string[];
-        }
+        }>;
+        auto_stop?: {
+          enabled: boolean;
+          time: string;
+          weekdays: number[];
+        };
+      }
+      | {
+        enabled: boolean;
+        time: string;
+        weekdays: number[];
+        fast: boolean;
+        resume: boolean;
+        force_full: boolean;
+        only: string[];
+      }
   ) =>
     request<ScheduleResponse>("/api/schedule", {
       method: "POST",

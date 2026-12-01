@@ -52,6 +52,7 @@ import platform_db  # noqa: E402
 import report_validate  # noqa: E402
 import scoring  # noqa: E402
 import vcs  # noqa: E402
+import xlsx_export  # noqa: E402
 from adapters import summary as summary_adapter  # noqa: E402
 
 SAFE_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -125,20 +126,57 @@ def _normalize_plan(raw: dict, fallback_id: str = "default", fallback_name: str 
     return base
 
 
-def _load_schedule_plans(output_dir: Path) -> list[dict]:
-    """读取多计划 schedule.json；自动兼容旧单计划格式并平滑迁移。"""
+def _default_auto_stop() -> dict:
+    return {
+        "enabled": True,
+        "time": "08:30",
+        "weekdays": [1, 2, 3, 4, 5],
+        "last_triggered_slot": None,
+        "last_triggered_at": None,
+        "last_stopped_tasks": [],
+        "last_note": None,
+    }
+
+
+def _normalize_auto_stop(raw: dict | None) -> dict:
+    base = _default_auto_stop()
+    if isinstance(raw, dict):
+        for k in base:
+            if k in raw:
+                base[k] = raw[k]
+    base["enabled"] = bool(base.get("enabled", True))
+    t = str(base.get("time") or "08:30").strip()
+    base["time"] = t if TIME_HHMM_RE.fullmatch(t) else "08:30"
+    raw_days = base.get("weekdays")
+    if isinstance(raw_days, list):
+        base["weekdays"] = sorted({int(d) for d in raw_days if str(d).isdigit() and 1 <= int(d) <= 7}) or [1, 2, 3, 4, 5]
+    else:
+        base["weekdays"] = [1, 2, 3, 4, 5]
+    if not isinstance(base.get("last_stopped_tasks"), list):
+        base["last_stopped_tasks"] = []
+    return base
+
+
+def _load_schedule_state(output_dir: Path) -> tuple[list[dict], dict]:
+    """读取多计划 schedule.json 与工作时间自动停止策略；自动兼容旧单计划格式。"""
     raw = _read_json(_schedule_file(output_dir))
     if isinstance(raw, dict):
+        auto_stop = _normalize_auto_stop(raw.get("auto_stop"))
         if isinstance(raw.get("plans"), list):
             plans = [
                 _normalize_plan(p, fallback_id=f"plan-{idx + 1}", fallback_name=f"定时计划 {idx + 1}")
                 for idx, p in enumerate(raw["plans"])
                 if isinstance(p, dict)
             ]
-            return plans
+            return plans, auto_stop
         # 兼容旧单条格式
-        return [_normalize_plan(raw, fallback_id="default", fallback_name="默认定时计划")]
-    return [_default_schedule()]
+        return [_normalize_plan(raw, fallback_id="default", fallback_name="默认定时计划")], auto_stop
+    return [_default_schedule()], _default_auto_stop()
+
+
+def _load_schedule_plans(output_dir: Path) -> list[dict]:
+    plans, _ = _load_schedule_state(output_dir)
+    return plans
 
 
 def _load_schedule(output_dir: Path) -> dict:
@@ -146,13 +184,19 @@ def _load_schedule(output_dir: Path) -> dict:
     return plans[0] if plans else _default_schedule()
 
 
-def _save_schedule_plans(output_dir: Path, plans: list[dict]) -> None:
+def _save_schedule_state(output_dir: Path, plans: list[dict], auto_stop: dict | None = None) -> None:
     target = _schedule_file(output_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"version": 2, "plans": plans}
+    if auto_stop is None:
+        _, auto_stop = _load_schedule_state(output_dir)
+    payload = {"version": 2, "plans": plans, "auto_stop": _normalize_auto_stop(auto_stop)}
     tmp = target.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, target)
+
+
+def _save_schedule_plans(output_dir: Path, plans: list[dict]) -> None:
+    _save_schedule_state(output_dir, plans, None)
 
 
 def _next_run_at(schedule: dict, now_dt: dt.datetime | None = None) -> str | None:
@@ -176,7 +220,8 @@ def _next_run_at(schedule: dict, now_dt: dt.datetime | None = None) -> str | Non
     return None
 
 
-def _build_schedule_response(plans: list[dict], now_dt: dt.datetime | None = None) -> dict:
+def _build_schedule_response(plans: list[dict], now_dt: dt.datetime | None = None,
+                             auto_stop: dict | None = None) -> dict:
     now = now_dt or dt.datetime.now()
     enriched: list[dict] = []
     earliest_slot: str | None = None
@@ -190,9 +235,12 @@ def _build_schedule_response(plans: list[dict], now_dt: dt.datetime | None = Non
             earliest_slot = nxt
             earliest_name = item.get("name") or item.get("id")
     primary = enriched[0] if enriched else _default_schedule()
+    as_cfg = _normalize_auto_stop(auto_stop)
+    as_cfg["next_stop_at"] = _next_run_at(as_cfg, now)
     return {
         "plans": enriched,
         "schedule": primary,
+        "auto_stop": as_cfg,
         "next_run_at": earliest_slot,
         "next_plan_name": earliest_name,
         "server_time": now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -246,9 +294,40 @@ def _validate_single_plan(payload: dict, existing: dict | None, idx: int) -> tup
     return merged, None
 
 
+def _validate_auto_stop(raw: dict, existing: dict) -> tuple[dict | None, str | None]:
+    enabled = bool(raw.get("enabled", existing["enabled"]))
+    time_str = str(raw.get("time", existing["time"])).strip()
+    if not TIME_HHMM_RE.fullmatch(time_str):
+        return None, "自动停止时间格式必须为 HH:MM（24 小时制，例如 08:30）"
+    raw_days = raw.get("weekdays", existing["weekdays"])
+    if not isinstance(raw_days, list):
+        return None, "自动停止的 weekdays 必须为 1–7 的整数列表"
+    try:
+        weekdays = sorted({int(d) for d in raw_days if 1 <= int(d) <= 7})
+    except (TypeError, ValueError):
+        return None, "自动停止的 weekdays 必须为 1–7 的整数列表"
+    if enabled and not weekdays:
+        return None, "启用自动停止时至少需要选择一个星期"
+    merged = dict(existing)
+    merged.update({
+        "enabled": enabled,
+        "time": time_str,
+        "weekdays": weekdays or [1, 2, 3, 4, 5],
+    })
+    return merged, None
+
+
 def _update_schedule(output_dir: Path, payload: dict) -> dict:
     with SCHEDULE_LOCK:
-        cur_plans = _load_schedule_plans(output_dir)
+        cur_plans, cur_auto_stop = _load_schedule_state(output_dir)
+        next_auto_stop = dict(cur_auto_stop)
+        has_auto_stop = isinstance(payload.get("auto_stop"), dict)
+        if has_auto_stop:
+            validated_as, err_as = _validate_auto_stop(payload["auto_stop"], cur_auto_stop)
+            if err_as or validated_as is None:
+                return {"bad_request": True, "error": err_as or "自动停止配置无效"}
+            next_auto_stop = validated_as
+
         by_id = {p["id"]: p for p in cur_plans}
         if isinstance(payload.get("plans"), list):
             raw_list = payload["plans"]
@@ -267,8 +346,12 @@ def _update_schedule(output_dir: Path, payload: dict) -> dict:
                     validated["id"] = f"plan-{uuid.uuid4().hex[:8]}"
                 seen_ids.add(validated["id"])
                 next_plans.append(validated)
-            _save_schedule_plans(output_dir, next_plans)
-            return _build_schedule_response(next_plans)
+            _save_schedule_state(output_dir, next_plans, next_auto_stop)
+            return _build_schedule_response(next_plans, auto_stop=next_auto_stop)
+
+        if has_auto_stop and not any(k in payload for k in ("enabled", "time", "weekdays", "fast", "resume", "force_full", "only")):
+            _save_schedule_state(output_dir, cur_plans, next_auto_stop)
+            return _build_schedule_response(cur_plans, auto_stop=next_auto_stop)
 
         # 向后兼容单条定时配置 payload
         first = cur_plans[0] if cur_plans else _default_schedule()
@@ -276,8 +359,8 @@ def _update_schedule(output_dir: Path, payload: dict) -> dict:
         if err or validated is None:
             return {"bad_request": True, "error": err or "定时计划参数无效"}
         next_plans = [validated, *cur_plans[1:]]
-        _save_schedule_plans(output_dir, next_plans)
-        return _build_schedule_response(next_plans)
+        _save_schedule_state(output_dir, next_plans, next_auto_stop)
+        return _build_schedule_response(next_plans, auto_stop=next_auto_stop)
 
 
 def _resolve_plan_only_targets(plan: dict, cfg: dict) -> tuple[list[str] | None, str | None]:
@@ -303,14 +386,68 @@ def _resolve_plan_only_targets(plan: dict, cfg: dict) -> tuple[list[str] | None,
 
 
 def _schedule_tick(cfg: dict, now_dt: dt.datetime | None = None) -> dict | None:
-    """检查当前分钟是否命中任意一条已启用的定时计划；命中则异步启动扫描并持久化触发槽位。"""
+    """检查当前分钟是否命中自动停止点或定时扫描计划；自动停止优先于启动，避免工作时间占用算力。"""
     output_dir: Path = cfg["output_dir"]
     now = now_dt or dt.datetime.now()
     slot = now.strftime("%Y-%m-%d %H:%M")
     hhmm = now.strftime("%H:%M")
     weekday = now.isoweekday()
     with SCHEDULE_LOCK:
-        plans = _load_schedule_plans(output_dir)
+        plans, auto_stop = _load_schedule_state(output_dir)
+
+        # 1. 工作时间自动停止检查（如工作日 08:30）：自动终止仍在运行的扫描任务并保留已完成项目报告
+        if (
+            auto_stop.get("enabled")
+            and auto_stop.get("time") == hhmm
+            and weekday in (auto_stop.get("weekdays") or [])
+            and auto_stop.get("last_triggered_slot") != slot
+        ):
+            auto_stop["last_triggered_slot"] = slot
+            auto_stop["last_triggered_at"] = now.isoformat(timespec="seconds")
+            with SCAN_LOCK:
+                running_tids = [tid for tid, t in SCAN_TASKS.items() if t.get("status") == "running"]
+            stopped_tids: list[str] = []
+            stop_msg = f"到达工作时间自动停止点（{hhmm}），系统自动终止未完成扫描并保留已完成报告，晚间定时任务将自动续扫。"
+            for tid in running_tids:
+                cres = _cancel_scan_task(tid, reason=stop_msg)
+                if not cres.get("not_found") and not cres.get("conflict"):
+                    stopped_tids.append(tid)
+            # 若存在挂起暂停标志一并解除，并把当前运行中批次安全收敛为已完成/部分失败态（保留所有已完成报告）
+            if _get_pause_state(output_dir).get("paused"):
+                _set_pause_state(output_dir, False, actor={"username": "auto-stop"})
+            marked_runs: list[str] = []
+            if stopped_tids:
+                for r in _discover_runs(output_dir):
+                    if r.get("status") == "running":
+                        mres = _mark_run_aborted(output_dir, r["date"], r["run_id"])
+                        if mres.get("ok"):
+                            marked_runs.append(f"{r['date']}/{r['run_id']}")
+            auto_stop["last_stopped_tasks"] = stopped_tids
+            if stopped_tids:
+                auto_stop["last_note"] = f"已自动停止 {len(stopped_tids)} 个运行中任务（保留已完成报告）"
+            else:
+                auto_stop["last_note"] = "到点巡检时无运行中扫描任务"
+            _save_schedule_state(output_dir, plans, auto_stop)
+            db: platform_db.PlatformDB | None = cfg.get("db")
+            if db is not None and stopped_tids:
+                try:
+                    db.record_audit(
+                        {"username": "system", "role": "superadmin"},
+                        "auto_stop_scan",
+                        target=",".join(stopped_tids),
+                        detail={"slot": slot, "stopped_tasks": stopped_tids, "marked_runs": marked_runs},
+                        client_ip="scheduler",
+                    )
+                except Exception:
+                    pass
+            return {
+                "auto_stopped": True,
+                "stopped_tasks": stopped_tids,
+                "marked_runs": marked_runs,
+                "note": auto_stop["last_note"],
+            }
+
+        # 2. 检查是否命中定时启动计划
         matched_idx: int | None = None
         for idx, sched in enumerate(plans):
             if not sched.get("enabled"):
@@ -330,7 +467,7 @@ def _schedule_tick(cfg: dict, now_dt: dt.datetime | None = None) -> dict | None:
         only_targets, resolve_err = _resolve_plan_only_targets(sched, cfg)
         if resolve_err:
             sched["last_error"] = resolve_err
-            _save_schedule_plans(output_dir, plans)
+            _save_schedule_state(output_dir, plans, auto_stop)
             return {"error": resolve_err, "plan_id": sched["id"]}
 
         payload = {
@@ -351,7 +488,7 @@ def _schedule_tick(cfg: dict, now_dt: dt.datetime | None = None) -> dict | None:
             sched["last_error"] = None
         else:
             sched["last_error"] = res.get("error") or "定时触发失败"
-        _save_schedule_plans(output_dir, plans)
+        _save_schedule_state(output_dir, plans, auto_stop)
         return res
 
 
@@ -2365,7 +2502,7 @@ def _start_scan_task(payload: dict, root: Path, settings_path: Path, projects_cs
     return {"task_id": task_id, "status": "running", "command": task["command"]}
 
 
-def _cancel_scan_task(task_id: str) -> dict:
+def _cancel_scan_task(task_id: str, reason: str | None = None) -> dict:
     with SCAN_LOCK:
         task = SCAN_TASKS.get(task_id)
         if not task:
@@ -2373,14 +2510,394 @@ def _cancel_scan_task(task_id: str) -> dict:
         if task["status"] != "running":
             return {"conflict": True, "error": f"任务当前状态为 {task['status']}，无法中止"}
         task["_cancelled"] = True
-        task["logs"].append("[web_server] 收到中止请求，正在停止扫描进程…")
+        msg = f"[web_server] {reason}" if reason else "[web_server] 收到中止请求，正在停止扫描进程…"
+        task["logs"].append(msg)
         proc = task.get("_proc")
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
             except OSError:
                 pass
+
+            def _force_kill_if_stuck(p=proc) -> None:
+                time.sleep(8.0)
+                if p.poll() is None:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+
+            threading.Thread(target=_force_kill_if_stuck, daemon=True).start()
         return {"task_id": task_id, "status": "cancelling"}
+
+
+def _level_group_spec(raw_level: str) -> tuple[str, set[str], str]:
+    """解析问题等级筛选（支持 P0 / P1 / P2_P3 / P2/P3 / P2 / P3 / 空=全部）。"""
+    lv = (raw_level or "").strip().upper().replace(" ", "")
+    if lv == "P0":
+        return "P0", {"P0"}, "P0 致命问题"
+    if lv == "P1":
+        return "P1", {"P1"}, "P1 严重问题"
+    if lv in ("P2_P3", "P2/P3", "P2-P3", "P2P3"):
+        return "P2_P3", {"P2", "P3"}, "P2/P3 一般与优化问题"
+    if lv == "P2":
+        return "P2", {"P2"}, "P2 一般问题"
+    if lv == "P3":
+        return "P3", {"P3"}, "P3 优化建议"
+    return "ALL", {"P0", "P1", "P2", "P3"}, "全部等级 (P0–P3)"
+
+
+def _checklist_lookups(checklist: dict) -> tuple[dict[str, str], dict[str, str]]:
+    dim_map = {str(d["id"]): str(d["name"]) for d in (checklist.get("dimensions") or [])}
+    item_map = {str(it["id"]): str(it["name"]) for it in (checklist.get("items") or [])}
+    return dim_map, item_map
+
+
+def _md_cell(val: object) -> str:
+    return str(val or "").replace("|", "｜").replace("\r", " ").replace("\n", " ").strip()
+
+
+def _build_filtered_batch_report(
+    output_dir: Path,
+    date_str: str,
+    run_id: str,
+    checklist: dict,
+    projects_csv: Path | None,
+    db: platform_db.PlatformDB | None,
+    allowed_pids: set[str] | None = None,
+    level_raw: str = "",
+    project_id_filter: str = "",
+    project_query: str = "",
+) -> dict:
+    """按「批次 + 等级（P0 / P1 / P2/P3）」与「批次 + 项目」跨项目聚合生成《AI代码质量审查报告》。"""
+    run_file = _resolve_run_file(output_dir, date_str, run_id)
+    run_data = _read_json(run_file)
+    if not isinstance(run_data, dict):
+        return {"not_found": True, "error": "未找到该批次运行记录"}
+
+    rep_dir = _resolve_report_dir(output_dir, date_str, run_id)
+    catalog = {p["project_id"]: p for p in _load_catalog(projects_csv, db=db)}
+    dim_map, item_map = _checklist_lookups(checklist)
+    level_key, allowed_levels, level_label = _level_group_spec(level_raw)
+    pid_filter = (project_id_filter or "").strip()
+    pq = (project_query or "").strip().lower()
+
+    proj_summaries: list[dict] = []
+    all_issues: list[dict] = []
+    total_counts = {lv: 0 for lv in LEVELS}
+
+    for rec in run_data.get("projects") or []:
+        if rec.get("status") != "ok":
+            continue
+        pid = str(rec.get("project_id") or "")
+        if not pid or not _is_safe_segment(pid):
+            continue
+        if allowed_pids is not None and pid not in allowed_pids:
+            continue
+        meta = catalog.get(pid, {})
+        pname = str(meta.get("project_name") or rec.get("project_name") or pid)
+        dept = str(meta.get("department") or rec.get("department") or "")
+        owner = str(meta.get("owner") or rec.get("owner") or "")
+
+        if pid_filter and pid != pid_filter:
+            continue
+        if pq and pq not in f"{pid} {pname} {dept} {owner}".lower():
+            continue
+
+        md_file = rep_dir / f"{pid}.md"
+        if not md_file.is_file():
+            continue
+        proj_weights, weights_key = _project_weights(meta, checklist)
+        parsed_rep = _parse_markdown_report(md_file, checklist, proj_weights, weights_key)
+        triages = db.list_project_triages(pid) if db is not None else {}
+
+        matched_for_proj: list[dict] = []
+        proj_lv_counts = {lv: 0 for lv in LEVELS}
+        for iss in parsed_rep.get("issues") or []:
+            lv = str(iss.get("level") or "P3").upper()
+            if lv not in allowed_levels:
+                continue
+            item_id = str(iss.get("item_id") or "")
+            dim_id = item_id.split(".")[0] if "." in item_id else ""
+            dim_name = dim_map.get(dim_id, "其他")
+            item_name = item_map.get(item_id, "")
+            fp = platform_db.compute_issue_fingerprint(
+                item_id, str(iss.get("title") or ""), str(iss.get("evidence_text") or "")
+            )
+            tr = triages.get(fp)
+            st_val = tr["status"] if tr else "open"
+            enriched = {
+                "project_id": pid,
+                "project_name": pname,
+                "department": dept,
+                "owner": owner,
+                "issue_id": str(iss.get("issue_id") or ""),
+                "item_id": item_id,
+                "item_name": item_name,
+                "dimension": dim_name,
+                "level": lv,
+                "title": str(iss.get("title") or ""),
+                "evidence_text": str(iss.get("evidence_text") or ""),
+                "impact": str(iss.get("impact") or ""),
+                "suggestion": str(iss.get("suggestion") or ""),
+                "effort": str(iss.get("effort") or ""),
+                "fingerprint": fp,
+                "triage_status": st_val,
+                "triage_reason": tr["reason"] if tr else "",
+            }
+            matched_for_proj.append(enriched)
+            all_issues.append(enriched)
+            if lv in proj_lv_counts:
+                proj_lv_counts[lv] += 1
+                total_counts[lv] += 1
+
+        sc = rec.get("report_scores") or parsed_rep.get("scores") or {}
+        proj_summaries.append({
+            "project_id": pid,
+            "project_name": pname,
+            "department": dept,
+            "owner": owner,
+            "total": report_validate.normalize_score(sc.get("total")),
+            "security": report_validate.normalize_score(sc.get("security_score")),
+            "matched_count": len(matched_for_proj),
+            "counts": proj_lv_counts,
+            "issues": matched_for_proj,
+        })
+
+    # 按命中问题数降序排列，便于先看最严重的项目
+    proj_summaries.sort(key=lambda x: (-x["matched_count"], -(x["counts"]["P0"]), x["project_name"]))
+    hit_projects = [p for p in proj_summaries if p["matched_count"] > 0]
+
+    scope_desc_parts = [f"问题等级：**{level_label}**"]
+    if pid_filter:
+        hit_name = proj_summaries[0]["project_name"] if proj_summaries else pid_filter
+        scope_desc_parts.append(f"指定项目：**{hit_name}**（`{pid_filter}`）")
+    elif pq:
+        scope_desc_parts.append(f"项目关键词：**{project_query.strip()}**")
+    else:
+        scope_desc_parts.append("项目范围：**该批次全部已检项目**")
+
+    lines: list[str] = [
+        "# AI代码质量审查报告",
+        "",
+        "## 报告概览",
+        f"- **检查批次号**：`{date_str} / {run_id}`",
+        f"- **筛选条件**：{'；'.join(scope_desc_parts)}",
+        f"- **覆盖项目数**：共 {len(proj_summaries)} 个项目，其中命中问题 {len(hit_projects)} 个项目",
+        f"- **命中问题总数**：**{len(all_issues)}** 条（P0：{total_counts['P0']}，P1：{total_counts['P1']}，P2：{total_counts['P2']}，P3：{total_counts['P3']}）",
+        "",
+    ]
+
+    if hit_projects:
+        lines.extend([
+            "## 项目问题汇总",
+            "| 序号 | 项目名称 | 部门 | 负责人 | 总评分 | 安全评分 | 命中问题数 | P0 | P1 | P2 | P3 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for idx, ps in enumerate(hit_projects, 1):
+            t_str = f"{ps['total']:.1f}" if ps["total"] is not None else "—"
+            s_str = f"{ps['security']:.1f}" if ps["security"] is not None else "—"
+            c = ps["counts"]
+            lines.append(
+                f"| {idx} | {_md_cell(ps['project_name'])} | {_md_cell(ps['department'] or '—')} | "
+                f"{_md_cell(ps['owner'] or '—')} | {t_str} | {s_str} | **{ps['matched_count']}** | "
+                f"{c['P0']} | {c['P1']} | {c['P2']} | {c['P3']} |"
+            )
+        lines.append("")
+        lines.append("## 风险问题明细")
+        lines.append("")
+        for idx, ps in enumerate(hit_projects, 1):
+            lines.append(
+                f"### {idx}. {ps['project_name']}（{ps['department'] or '未分组'} · 负责人：{ps['owner'] or '未指定'} · 共 {ps['matched_count']} 项）"
+            )
+            lines.append("")
+            lines.append("| 序号 | 编号 | 等级 | 质量八性 | 检查项 | 问题标题 | 证据位置 | 影响 | 修复建议 | 工作量 |")
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+            for j, iss in enumerate(ps["issues"], 1):
+                item_disp = f"{iss['item_id']} {iss['item_name']}".strip()
+                lines.append(
+                    f"| {j} | {_md_cell(iss['issue_id'])} | **{iss['level']}** | {_md_cell(iss['dimension'])} | "
+                    f"{_md_cell(item_disp)} | {_md_cell(iss['title'])} | {_md_cell(iss['evidence_text'] or '—')} | "
+                    f"{_md_cell(iss['impact'] or '—')} | {_md_cell(iss['suggestion'] or '—')} | {_md_cell(iss['effort'] or '—')} |"
+                )
+            lines.append("")
+    else:
+        lines.extend([
+            "## 审查结论",
+            "",
+            "当前筛选条件下未检出符合条件的风险问题。",
+            "",
+        ])
+
+    return {
+        "type": "filtered",
+        "date": date_str,
+        "run_id": run_id,
+        "level_group": level_key,
+        "level_label": level_label,
+        "project_id": pid_filter or None,
+        "project_query": project_query.strip(),
+        "project_count": len(proj_summaries),
+        "matched_project_count": len(hit_projects),
+        "issue_count": len(all_issues),
+        "issue_counts": total_counts,
+        "markdown": "\n".join(lines),
+        "issues": all_issues,
+    }
+
+
+LEDGER_HEADERS: list[str] = [
+    "序号",
+    "检查批次号",
+    "项目名称",
+    "负责人",
+    "质量八性",
+    "检查项",
+    "问题等级",
+    "问题明细",
+    "是否需整改",
+    "整改计划完成时间",
+    "是否整改完成",
+    "整改实际完成时间",
+    "备注",
+]
+LEDGER_COL_WIDTHS: list[float] = [8, 26, 26, 12, 13, 22, 10, 52, 12, 16, 13, 16, 28]
+
+
+def _sync_runs_to_ledger(
+    output_dir: Path,
+    checklist: dict,
+    projects_csv: Path | None,
+    db: platform_db.PlatformDB,
+    *,
+    force: bool = False,
+) -> dict:
+    """将磁盘扫描批次报告中的风险问题按时间顺序同步至 audit_ledger 表（自动继承跨批次同指纹填报）。"""
+    runs = _discover_runs(output_dir)
+    if not runs:
+        return {"synced_batches": 0, "inserted": 0, "inherited": 0, "updated": 0}
+    already_synced = set() if force else db.synced_ledger_batches()
+    catalog = {p["project_id"]: p for p in _load_catalog(projects_csv, db=db)}
+    dim_map, item_map = _checklist_lookups(checklist)
+
+    total_batches = 0
+    total_inserted = 0
+    total_inherited = 0
+    total_updated = 0
+
+    # 按时间从早到晚遍历，确保早期批次的人工填报可被后续批次同指纹问题正确继承
+    for r in reversed(runs):
+        date_str, run_id = str(r.get("date") or ""), str(r.get("run_id") or "")
+        if not date_str or not run_id:
+            continue
+        is_running = r.get("status") == "running"
+        if not force and not is_running and (date_str, run_id) in already_synced:
+            continue
+        run_data = _read_json(_resolve_run_file(output_dir, date_str, run_id))
+        if not isinstance(run_data, dict):
+            continue
+        rep_dir = _resolve_report_dir(output_dir, date_str, run_id)
+        entries: list[dict] = []
+        for rec in run_data.get("projects") or []:
+            if rec.get("status") != "ok":
+                continue
+            pid = str(rec.get("project_id") or "")
+            if not pid or not _is_safe_segment(pid):
+                continue
+            md_file = rep_dir / f"{pid}.md"
+            if not md_file.is_file():
+                continue
+            meta = catalog.get(pid, {})
+            pname = str(meta.get("project_name") or rec.get("project_name") or pid)
+            dept = str(meta.get("department") or rec.get("department") or "")
+            owner = str(meta.get("owner") or rec.get("owner") or "")
+            proj_weights, weights_key = _project_weights(meta, checklist)
+            parsed_rep = _parse_markdown_report(md_file, checklist, proj_weights, weights_key)
+            for iss in parsed_rep.get("issues") or []:
+                item_id = str(iss.get("item_id") or "").strip()
+                dim_id = item_id.split(".")[0] if "." in item_id else ""
+                dim_name = dim_map.get(dim_id, "其他")
+                item_name = item_map.get(item_id, "")
+                title = str(iss.get("title") or "").strip()
+                evidence_txt = str(iss.get("evidence_text") or "").strip()
+                impact = str(iss.get("impact") or "").strip()
+                suggestion = str(iss.get("suggestion") or "").strip()
+                detail_parts = [title] if title else []
+                if evidence_txt:
+                    detail_parts.append(f"证据：{evidence_txt}")
+                if impact:
+                    detail_parts.append(f"影响：{impact}")
+                if suggestion:
+                    detail_parts.append(f"建议：{suggestion}")
+                detail_str = "；".join(detail_parts) or title
+                fp = platform_db.compute_issue_fingerprint(item_id, title, evidence_txt)
+                entries.append({
+                    "project_id": pid,
+                    "project_name": pname,
+                    "department": dept,
+                    "owner": owner,
+                    "dimension": dim_name,
+                    "item_id": item_id,
+                    "item_name": item_name,
+                    "level": str(iss.get("level") or "P3").upper(),
+                    "issue_id": str(iss.get("issue_id") or ""),
+                    "title": title,
+                    "detail": detail_str,
+                    "fingerprint": fp,
+                })
+        if entries:
+            res = db.sync_ledger_entries(date_str, run_id, entries)
+            total_batches += 1
+            total_inserted += res["inserted"]
+            total_inherited += res["inherited"]
+            total_updated += res["updated"]
+    return {
+        "synced_batches": total_batches,
+        "inserted": total_inserted,
+        "inherited": total_inherited,
+        "updated": total_updated,
+    }
+
+
+def _ledger_filter_kwargs(qs: dict[str, list[str]], allowed_pids: set[str] | None) -> dict:
+    return {
+        "allowed_pids": allowed_pids,
+        "batch": qs.get("batch", [""])[0].strip(),
+        "level": qs.get("level", [""])[0].strip(),
+        "project": qs.get("project", [""])[0].strip(),
+        "dimension": qs.get("dimension", [""])[0].strip(),
+        "item": qs.get("item", [""])[0].strip(),
+        "q": qs.get("q", [""])[0].strip(),
+        "planned_from": qs.get("planned_from", [""])[0].strip(),
+        "planned_to": qs.get("planned_to", [""])[0].strip(),
+        "overdue": qs.get("overdue", [""])[0].strip().lower() in ("1", "true", "yes"),
+        "is_fixed": qs.get("is_fixed", [""])[0].strip(),
+        "need_fix": qs.get("need_fix", [""])[0].strip(),
+        "actual_from": qs.get("actual_from", [""])[0].strip(),
+        "actual_to": qs.get("actual_to", [""])[0].strip(),
+    }
+
+
+def _ledger_rows_for_export(items: list[dict]) -> list[list[object]]:
+    out: list[list[object]] = []
+    for idx, it in enumerate(items, 1):
+        item_label = f"{it.get('item_id', '')} {it.get('item_name', '')}".strip()
+        out.append([
+            idx,
+            it.get("batch_key", ""),
+            it.get("project_name", ""),
+            it.get("owner", ""),
+            it.get("dimension", ""),
+            item_label,
+            it.get("level", ""),
+            it.get("detail", ""),
+            it.get("need_fix", "是"),
+            it.get("planned_due_date", ""),
+            it.get("is_fixed", "否"),
+            it.get("actual_fix_date", ""),
+            it.get("remark", ""),
+        ])
+    return out
 
 
 def _generate_batch_summary_now(output_dir: Path, date_str: str, run_id: str, projects_csv: Path) -> dict:
@@ -2711,6 +3228,46 @@ class AuditHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/reports/"):
             segs = [urllib.parse.unquote(s) for s in path[len("/api/reports/"):].split("/") if s]
+            # GET /api/reports/<date>/<run_id>/_filtered/docx -> 按批次+等级/项目导出《AI代码质量审查报告》Word
+            if len(segs) == 4 and segs[2] == "_filtered" and segs[3] == "docx" and all(_is_safe_segment(s) for s in segs[:2]):
+                date_str, run_id = segs[0], segs[1]
+                qs = urllib.parse.parse_qs(parsed.query)
+                lv = qs.get("level", [""])[0]
+                pid_f = qs.get("project_id", [""])[0]
+                pq = qs.get("q", [""])[0]
+                built = _build_filtered_batch_report(
+                    output_dir, date_str, run_id, checklist, effective_csv, db,
+                    allowed_pids=allowed_pids, level_raw=lv, project_id_filter=pid_f, project_query=pq,
+                )
+                if built.get("not_found"):
+                    return self._send_json(404, {"error": built["error"]})
+                suffix_parts = [date_str, run_id]
+                if pid_f:
+                    suffix_parts.append(pid_f)
+                elif pq.strip():
+                    suffix_parts.append(pq.strip()[:24])
+                if built["level_group"] != "ALL":
+                    suffix_parts.append(built["level_group"].replace("_", "-"))
+                docx_bytes = docx_export.markdown_to_docx_bytes(built["markdown"], title="AI代码质量审查报告")
+                return self._send_binary(
+                    docx_bytes,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    f"AI代码质量审查报告_{'_'.join(suffix_parts)}.docx",
+                )
+            # GET /api/reports/<date>/<run_id>/_filtered -> 按批次+等级/项目聚合报告 JSON+Markdown
+            if len(segs) == 3 and segs[2] == "_filtered" and all(_is_safe_segment(s) for s in segs[:2]):
+                date_str, run_id = segs[0], segs[1]
+                qs = urllib.parse.parse_qs(parsed.query)
+                lv = qs.get("level", [""])[0]
+                pid_f = qs.get("project_id", [""])[0]
+                pq = qs.get("q", [""])[0]
+                built = _build_filtered_batch_report(
+                    output_dir, date_str, run_id, checklist, effective_csv, db,
+                    allowed_pids=allowed_pids, level_raw=lv, project_id_filter=pid_f, project_query=pq,
+                )
+                if built.get("not_found"):
+                    return self._send_json(404, {"error": built["error"]})
+                return self._send_json(200, built)
             # GET /api/reports/<date>/<run_id>/<target>/docx -> 导出 Word (.docx)
             if len(segs) == 4 and segs[3] == "docx" and all(_is_safe_segment(s) for s in segs[:3]):
                 date_str, run_id, target = segs[0], segs[1], segs[2]
@@ -2921,6 +3478,62 @@ class AuditHandler(BaseHTTPRequestHandler):
                 "checklist_dimensions": checklist["dimensions"],
             })
 
+        if path == "/api/ledger/export":
+            qs = urllib.parse.parse_qs(parsed.query)
+            _sync_runs_to_ledger(output_dir, checklist, effective_csv, db, force=False)
+            items = db.list_ledger_entries(**_ledger_filter_kwargs(qs, allowed_pids))
+            rows = _ledger_rows_for_export(items)
+            fmt = (qs.get("format", ["xlsx"])[0] or "xlsx").strip().lower()
+            today_str = dt.date.today().isoformat()
+            if fmt == "csv":
+                import io as _io
+                buf = _io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow(LEDGER_HEADERS)
+                writer.writerows(rows)
+                data_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+                return self._send_binary(
+                    data_bytes,
+                    "text/csv; charset=utf-8",
+                    f"代码检查记录台账_{today_str}.csv",
+                )
+            xlsx_bytes = xlsx_export.build_xlsx_bytes(
+                LEDGER_HEADERS,
+                rows,
+                sheet_name="代码检查记录台账",
+                col_widths=LEDGER_COL_WIDTHS,
+            )
+            return self._send_binary(
+                xlsx_bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                f"代码检查记录台账_{today_str}.xlsx",
+            )
+
+        if path == "/api/ledger":
+            qs = urllib.parse.parse_qs(parsed.query)
+            _sync_runs_to_ledger(output_dir, checklist, effective_csv, db, force=False)
+            items = db.list_ledger_entries(**_ledger_filter_kwargs(qs, allowed_pids))
+            today_str = dt.date.today().isoformat()
+            summary = {
+                "total": len(items),
+                "p0": sum(1 for x in items if x["level"] == "P0"),
+                "p1": sum(1 for x in items if x["level"] == "P1"),
+                "p2_p3": sum(1 for x in items if x["level"] in ("P2", "P3")),
+                "fixed": sum(1 for x in items if x["is_fixed"] == "是"),
+                "unfixed": sum(1 for x in items if x["need_fix"] == "是" and x["is_fixed"] != "是"),
+                "overdue": sum(
+                    1 for x in items
+                    if x["need_fix"] == "是" and x["is_fixed"] != "是"
+                    and x["planned_due_date"] and x["planned_due_date"] < today_str
+                ),
+            }
+            return self._send_json(200, {
+                "items": items,
+                "summary": summary,
+                "filter_options": db.ledger_filter_options(allowed_pids=allowed_pids),
+                "today": today_str,
+            })
+
         if path == "/api/scans/pause":
             return self._send_json(200, _get_pause_state(output_dir))
 
@@ -2992,9 +3605,9 @@ class AuditHandler(BaseHTTPRequestHandler):
             if not self._require_role(cur_user, ("superadmin", "admin")):
                 return
             with SCHEDULE_LOCK:
-                plans = _load_schedule_plans(output_dir)
+                plans, auto_stop = _load_schedule_state(output_dir)
                 now = dt.datetime.now()
-            return self._send_json(200, _build_schedule_response(plans, now))
+            return self._send_json(200, _build_schedule_response(plans, now, auto_stop=auto_stop))
 
         if path == "/api/scans/progress":
             qs = urllib.parse.parse_qs(parsed.query)
@@ -3485,6 +4098,53 @@ class AuditHandler(BaseHTTPRequestHandler):
             return self._send_json(404, {"error": "未知的项目操作"})
 
         # 提示词在线配置与版本回滚（superadmin + admin）
+        if path == "/api/ledger/sync":
+            if not self._require_role(cur_user, ("superadmin", "admin")):
+                return
+            sync_res = _sync_runs_to_ledger(
+                self.cfg["output_dir"], self.cfg["checklist"], _effective_projects_csv(self.cfg), db, force=True
+            )
+            db.record_audit(cur_user, "sync_ledger", target="audit_ledger", detail=sync_res, client_ip=client_ip)
+            return self._send_json(200, sync_res)
+
+        if path.startswith("/api/ledger/"):
+            segs = [urllib.parse.unquote(s) for s in path[len("/api/ledger/"):].split("/") if s]
+            if len(segs) == 2 and segs[1] == "update":
+                try:
+                    entry_id = int(segs[0])
+                except ValueError:
+                    return self._send_json(400, {"error": "无效的台账记录 ID"})
+                existing = db.get_ledger_entry(entry_id)
+                if existing is None:
+                    return self._send_json(404, {"error": "未找到该台账记录"})
+                post_allowed_pids = _allowed_pids_for_user(cur_user, _effective_projects_csv(self.cfg), db=db)
+                if post_allowed_pids is not None and existing["project_id"] not in post_allowed_pids:
+                    return self._send_json(403, {"error": "普通用户仅可维护自己负责项目的台账记录"})
+                payload = self._read_json_body()
+                if payload is None:
+                    return self._send_json(400, {"error": "无效的 JSON 请求体"})
+                try:
+                    updated = db.update_ledger_entry(
+                        entry_id,
+                        need_fix=payload.get("need_fix") if "need_fix" in payload else None,
+                        planned_due_date=payload.get("planned_due_date") if "planned_due_date" in payload else None,
+                        is_fixed=payload.get("is_fixed") if "is_fixed" in payload else None,
+                        actual_fix_date=payload.get("actual_fix_date") if "actual_fix_date" in payload else None,
+                        remark=payload.get("remark") if "remark" in payload else None,
+                        updated_by=cur_user.get("display_name") or cur_user.get("username", ""),
+                    )
+                except ValueError as exc:
+                    return self._send_json(400, {"error": str(exc)})
+                db.record_audit(
+                    cur_user,
+                    "update_ledger",
+                    target=f"ledger#{entry_id}:{existing['project_id']}",
+                    detail={k: payload.get(k) for k in ("need_fix", "planned_due_date", "is_fixed", "actual_fix_date", "remark") if k in payload},
+                    client_ip=client_ip,
+                )
+                return self._send_json(200, {"item": updated})
+            return self._send_json(404, {"error": "未知的台账操作"})
+
         if path.startswith("/api/prompts/"):
             if not self._require_role(cur_user, ("superadmin", "admin")):
                 return

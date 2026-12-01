@@ -548,6 +548,35 @@ class PlatformDB:
                     PRIMARY KEY (project_id, fingerprint)
                 );
                 CREATE INDEX IF NOT EXISTS idx_issue_triages_project ON issue_triages(project_id, status);
+                CREATE TABLE IF NOT EXISTS audit_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_key TEXT NOT NULL,
+                    run_date TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    project_name TEXT NOT NULL DEFAULT '',
+                    department TEXT NOT NULL DEFAULT '',
+                    owner TEXT NOT NULL DEFAULT '',
+                    dimension TEXT NOT NULL DEFAULT '',
+                    item_id TEXT NOT NULL DEFAULT '',
+                    item_name TEXT NOT NULL DEFAULT '',
+                    level TEXT NOT NULL DEFAULT 'P3',
+                    issue_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL,
+                    need_fix TEXT NOT NULL DEFAULT '是',
+                    planned_due_date TEXT NOT NULL DEFAULT '',
+                    is_fixed TEXT NOT NULL DEFAULT '否',
+                    actual_fix_date TEXT NOT NULL DEFAULT '',
+                    remark TEXT NOT NULL DEFAULT '',
+                    updated_by TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(run_date, run_id, project_id, fingerprint)
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_ledger_batch ON audit_ledger(run_date DESC, run_id DESC);
+                CREATE INDEX IF NOT EXISTS idx_audit_ledger_fp ON audit_ledger(project_id, fingerprint, id DESC);
                 """
             )
             # 兼容已有数据库：为 projects 表补齐 VCS 类型、连通性巡检及近 7 天代码修改量字段
@@ -1879,6 +1908,346 @@ class PlatformDB:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM email_logs WHERE id = ?", (log_id,)).fetchone()
             return self._row_to_email_log(row) if row else None
+
+    # ---------- 代码检查记录台账（含工作日时限自动计算与跨批次同指纹继承） ----------
+
+    @staticmethod
+    def _row_to_ledger(row: sqlite3.Row) -> dict:
+        return {
+            "id": int(row["id"]),
+            "batch_key": row["batch_key"],
+            "run_date": row["run_date"],
+            "run_id": row["run_id"],
+            "project_id": row["project_id"],
+            "project_name": row["project_name"] or row["project_id"],
+            "department": row["department"] or "",
+            "owner": row["owner"] or "",
+            "dimension": row["dimension"] or "",
+            "item_id": row["item_id"] or "",
+            "item_name": row["item_name"] or "",
+            "level": row["level"] or "P3",
+            "issue_id": row["issue_id"] or "",
+            "title": row["title"] or "",
+            "detail": row["detail"] or "",
+            "fingerprint": row["fingerprint"],
+            "need_fix": row["need_fix"] or "是",
+            "planned_due_date": row["planned_due_date"] or "",
+            "is_fixed": row["is_fixed"] or "否",
+            "actual_fix_date": row["actual_fix_date"] or "",
+            "remark": row["remark"] or "",
+            "updated_by": row["updated_by"] or "",
+            "updated_at": row["updated_at"],
+            "created_at": row["created_at"],
+        }
+
+    def synced_ledger_batches(self) -> set[tuple[str, str]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT DISTINCT run_date, run_id FROM audit_ledger").fetchall()
+            return {(str(r["run_date"]), str(r["run_id"])) for r in rows}
+
+    def sync_ledger_entries(self, run_date: str, run_id: str, entries: list[dict]) -> dict:
+        """将单个扫描批次的问题条目同步入台账；新条目自动按工作日算计划完成时间，并继承历史同指纹人工填报。"""
+        now = _now_iso()
+        batch_key = f"{run_date} / {run_id}"
+        inserted, inherited, updated = 0, 0, 0
+        with self._lock, self._connect() as conn:
+            for item in entries:
+                pid = str(item.get("project_id") or "").strip()
+                fp = str(item.get("fingerprint") or "").strip()
+                if not pid or not fp:
+                    continue
+                existing = conn.execute(
+                    "SELECT id FROM audit_ledger WHERE run_date = ? AND run_id = ? AND project_id = ? AND fingerprint = ?",
+                    (run_date, run_id, pid, fp),
+                ).fetchone()
+                pname = str(item.get("project_name") or pid)[:200]
+                dept = str(item.get("department") or "")[:120]
+                owner = str(item.get("owner") or "")[:120]
+                dim = str(item.get("dimension") or "")[:60]
+                item_id = str(item.get("item_id") or "")[:32]
+                item_name = str(item.get("item_name") or "")[:120]
+                level = str(item.get("level") or "P3").upper()[:8]
+                issue_id = str(item.get("issue_id") or "")[:32]
+                title = str(item.get("title") or "")[:300]
+                detail = str(item.get("detail") or title)[:2000]
+
+                if existing is not None:
+                    # 仅刷新非人工元数据，绝不覆盖人工修改的整改字段
+                    conn.execute(
+                        """
+                        UPDATE audit_ledger
+                        SET project_name = ?, department = ?, owner = ?,
+                            dimension = CASE WHEN ? != '' THEN ? ELSE dimension END,
+                            item_name = CASE WHEN ? != '' THEN ? ELSE item_name END,
+                            detail = CASE WHEN detail = '' THEN ? ELSE detail END
+                        WHERE id = ?
+                        """,
+                        (pname, dept, owner, dim, dim, item_name, item_name, detail, int(existing["id"])),
+                    )
+                    updated += 1
+                    continue
+
+                # 新条目：先查找同一项目同一指纹的历史台账记录以继承人工填报
+                prev = conn.execute(
+                    """
+                    SELECT need_fix, planned_due_date, is_fixed, actual_fix_date, remark
+                    FROM audit_ledger
+                    WHERE project_id = ? AND fingerprint = ?
+                    ORDER BY run_date DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (pid, fp),
+                ).fetchone()
+
+                default_due = calc_planned_due_date(run_date, level)
+                if prev is not None:
+                    need_fix = str(prev["need_fix"] or "是")
+                    planned_due = str(prev["planned_due_date"] or "") or default_due
+                    is_fixed = str(prev["is_fixed"] or "否")
+                    actual_fix = str(prev["actual_fix_date"] or "")
+                    remark = str(prev["remark"] or "")
+                    inherited += 1
+                else:
+                    # 若尚无历史台账，参考 issue_triages 已有误报/修复标记
+                    tr = conn.execute(
+                        "SELECT status, reason, updated_at FROM issue_triages WHERE project_id = ? AND fingerprint = ?",
+                        (pid, fp),
+                    ).fetchone()
+                    need_fix = "是"
+                    planned_due = default_due
+                    is_fixed = "否"
+                    actual_fix = ""
+                    remark = ""
+                    if tr is not None:
+                        st_v = str(tr["status"] or "open")
+                        if st_v == "exempted":
+                            need_fix = "否"
+                            remark = str(tr["reason"] or "")[:500]
+                        elif st_v == "fixed":
+                            is_fixed = "是"
+                            actual_fix = str(tr["updated_at"] or "")[:10]
+                            remark = str(tr["reason"] or "")[:500]
+                        elif tr["reason"]:
+                            remark = str(tr["reason"] or "")[:500]
+
+                conn.execute(
+                    """
+                    INSERT INTO audit_ledger (
+                        batch_key, run_date, run_id, project_id, project_name, department, owner,
+                        dimension, item_id, item_name, level, issue_id, title, detail, fingerprint,
+                        need_fix, planned_due_date, is_fixed, actual_fix_date, remark,
+                        updated_by, updated_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                    """,
+                    (
+                        batch_key, run_date, run_id, pid, pname, dept, owner,
+                        dim, item_id, item_name, level, issue_id, title, detail, fp,
+                        need_fix, planned_due, is_fixed, actual_fix, remark,
+                        now, now,
+                    ),
+                )
+                inserted += 1
+        return {"inserted": inserted, "inherited": inherited, "updated": updated}
+
+    def list_ledger_entries(
+        self,
+        *,
+        allowed_pids: set[str] | None = None,
+        batch: str = "",
+        level: str = "",
+        project: str = "",
+        dimension: str = "",
+        item: str = "",
+        q: str = "",
+        planned_from: str = "",
+        planned_to: str = "",
+        overdue: bool = False,
+        is_fixed: str = "",
+        need_fix: str = "",
+        actual_from: str = "",
+        actual_to: str = "",
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if allowed_pids is not None:
+            if not allowed_pids:
+                return []
+            placeholders = ",".join("?" for _ in allowed_pids)
+            clauses.append(f"project_id IN ({placeholders})")
+            params.extend(sorted(allowed_pids))
+        if batch:
+            clauses.append("(batch_key = ? OR run_id = ? OR (run_date || '/' || run_id) = ?)")
+            params.extend([batch, batch, batch])
+        lv = (level or "").strip().upper()
+        if lv in ("P2_P3", "P2/P3", "P2-P3"):
+            clauses.append("level IN ('P2', 'P3')")
+        elif lv in ("P0", "P1", "P2", "P3"):
+            clauses.append("level = ?")
+            params.append(lv)
+        if project:
+            like_p = f"%{project.strip()}%"
+            clauses.append("(project_id = ? OR project_name LIKE ? OR project_id LIKE ?)")
+            params.extend([project.strip(), like_p, like_p])
+        if dimension:
+            clauses.append("dimension = ?")
+            params.append(dimension.strip())
+        if item:
+            like_it = f"%{item.strip()}%"
+            clauses.append("(item_id = ? OR item_id LIKE ? OR item_name LIKE ?)")
+            params.extend([item.strip(), like_it, like_it])
+        if q:
+            like_q = f"%{q.strip()}%"
+            clauses.append("(detail LIKE ? OR title LIKE ? OR remark LIKE ? OR owner LIKE ?)")
+            params.extend([like_q, like_q, like_q, like_q])
+        if planned_from:
+            clauses.append("planned_due_date != '' AND planned_due_date >= ?")
+            params.append(planned_from.strip()[:10])
+        if planned_to:
+            clauses.append("planned_due_date != '' AND planned_due_date <= ?")
+            params.append(planned_to.strip()[:10])
+        if overdue:
+            today_str = dt.date.today().isoformat()
+            clauses.append("need_fix = '是' AND is_fixed != '是' AND planned_due_date != '' AND planned_due_date < ?")
+            params.append(today_str)
+        if is_fixed in ("是", "否"):
+            clauses.append("is_fixed = ?")
+            params.append(is_fixed)
+        if need_fix in ("是", "否"):
+            clauses.append("need_fix = ?")
+            params.append(need_fix)
+        if actual_from:
+            clauses.append("actual_fix_date != '' AND actual_fix_date >= ?")
+            params.append(actual_from.strip()[:10])
+        if actual_to:
+            clauses.append("actual_fix_date != '' AND actual_fix_date <= ?")
+            params.append(actual_to.strip()[:10])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT * FROM audit_ledger {where_sql} "
+            "ORDER BY run_date DESC, run_id DESC, "
+            "CASE level WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END ASC, "
+            "project_name ASC, item_id ASC, id ASC"
+        )
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_ledger(r) for r in rows]
+
+    def ledger_filter_options(self, allowed_pids: set[str] | None = None) -> dict:
+        clauses = []
+        params: list[object] = []
+        if allowed_pids is not None:
+            if not allowed_pids:
+                return {"batches": [], "projects": [], "dimensions": [], "items": []}
+            placeholders = ",".join("?" for _ in allowed_pids)
+            clauses.append(f"project_id IN ({placeholders})")
+            params.extend(sorted(allowed_pids))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock, self._connect() as conn:
+            batches = [
+                r["batch_key"]
+                for r in conn.execute(
+                    f"SELECT DISTINCT batch_key, run_date, run_id FROM audit_ledger {where_sql} ORDER BY run_date DESC, run_id DESC",
+                    params,
+                ).fetchall()
+            ]
+            projects = [
+                {"project_id": r["project_id"], "project_name": r["project_name"] or r["project_id"]}
+                for r in conn.execute(
+                    f"SELECT DISTINCT project_id, project_name FROM audit_ledger {where_sql} ORDER BY project_name ASC",
+                    params,
+                ).fetchall()
+            ]
+            dims = [
+                r["dimension"]
+                for r in conn.execute(
+                    f"SELECT DISTINCT dimension FROM audit_ledger {where_sql} ORDER BY dimension ASC",
+                    params,
+                ).fetchall()
+                if r["dimension"]
+            ]
+            items = [
+                {"item_id": r["item_id"], "item_name": r["item_name"] or ""}
+                for r in conn.execute(
+                    f"SELECT DISTINCT item_id, item_name FROM audit_ledger {where_sql} ORDER BY item_id ASC",
+                    params,
+                ).fetchall()
+                if r["item_id"]
+            ]
+        return {"batches": batches, "projects": projects, "dimensions": dims, "items": items}
+
+    def get_ledger_entry(self, entry_id: int) -> dict | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM audit_ledger WHERE id = ?", (int(entry_id),)).fetchone()
+            return self._row_to_ledger(row) if row else None
+
+    def update_ledger_entry(
+        self,
+        entry_id: int,
+        *,
+        need_fix: str | None = None,
+        planned_due_date: str | None = None,
+        is_fixed: str | None = None,
+        actual_fix_date: str | None = None,
+        remark: str | None = None,
+        updated_by: str = "",
+    ) -> dict | None:
+        date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+        sets: list[str] = []
+        params: list[object] = []
+        if need_fix is not None:
+            nv = str(need_fix).strip()
+            if nv not in ("是", "否"):
+                raise ValueError("是否需整改只能填写「是」或「否」")
+            sets.append("need_fix = ?")
+            params.append(nv)
+        if planned_due_date is not None:
+            pv = str(planned_due_date).strip()
+            if pv and not date_re.match(pv):
+                raise ValueError("整改计划完成时间格式必须为 YYYY-MM-DD")
+            sets.append("planned_due_date = ?")
+            params.append(pv)
+        if is_fixed is not None:
+            fv = str(is_fixed).strip()
+            if fv not in ("是", "否"):
+                raise ValueError("是否整改完成只能填写「是」或「否」")
+            sets.append("is_fixed = ?")
+            params.append(fv)
+        if actual_fix_date is not None:
+            av = str(actual_fix_date).strip()
+            if av and not date_re.match(av):
+                raise ValueError("整改实际完成时间格式必须为 YYYY-MM-DD")
+            sets.append("actual_fix_date = ?")
+            params.append(av)
+        if remark is not None:
+            sets.append("remark = ?")
+            params.append(str(remark).strip()[:500])
+        if not sets:
+            return self.get_ledger_entry(entry_id)
+        now = _now_iso()
+        sets.extend(["updated_by = ?", "updated_at = ?"])
+        params.extend([str(updated_by or "")[:80], now, int(entry_id)])
+        with self._lock, self._connect() as conn:
+            conn.execute(f"UPDATE audit_ledger SET {', '.join(sets)} WHERE id = ?", params)
+            row = conn.execute("SELECT * FROM audit_ledger WHERE id = ?", (int(entry_id),)).fetchone()
+            return self._row_to_ledger(row) if row else None
+
+
+def calc_planned_due_date(base_date_str: str, level: str) -> str:
+    """按问题等级自动顺延工作日（跳过周六、周日）：P0 +5 个工作日、P1 +10 个工作日、P2/P3 +15 个工作日。"""
+    lv = str(level or "P3").strip().upper()
+    workdays = 5 if lv == "P0" else (10 if lv == "P1" else 15)
+    raw = str(base_date_str or "").strip()[:10]
+    try:
+        cur = dt.date.fromisoformat(raw)
+    except ValueError:
+        cur = dt.date.today()
+    added = 0
+    while added < workdays:
+        cur += dt.timedelta(days=1)
+        if cur.isoweekday() <= 5:
+            added += 1
+    return cur.isoformat()
 
 
 def mask_secret(value: str) -> str:

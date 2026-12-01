@@ -674,6 +674,122 @@ class OpsTriageStorageTests(unittest.TestCase):
             self.assertIn(col, csv_text)
         self.assertIn(",4,3,1,1,", csv_text)
 
+    def test_auto_stop_filtered_reports_and_audit_ledger_workflow(self) -> None:
+        """验证 08:30 自动停止、按批次+等级/项目导出审查报告、代码检查台账工作日时限/继承/筛选/xlsx 导出。"""
+        import io as _io
+        import zipfile as _zipfile
+
+        sa = _Client(self.base_url)
+        self.assertEqual(sa.request("POST", "/api/auth/login", {"username": "admin", "password": "SuperPassword123"})[0], 200)
+
+        # 1. 验证工作日自动停止配置与 08:30 自动终止运行中扫描
+        code, sc = sa.request("POST", "/api/schedule", {
+            "auto_stop": {"enabled": True, "time": "08:30", "weekdays": [1, 2, 3, 4, 5]},
+        })
+        self.assertEqual(code, 200)
+        self.assertTrue(sc["auto_stop"]["enabled"])
+        self.assertEqual(sc["auto_stop"]["time"], "08:30")
+
+        fake_task = {
+            "task_id": "220001-overnight",
+            "trigger": "schedule",
+            "triggered_by": "schedule:晚间扫描",
+            "command": "python3 run_daily.py --resume",
+            "status": "running",
+            "started_at": "2026-11-30T22:00:01",
+            "finished_at": None,
+            "returncode": None,
+            "logs": [],
+            "_proc": None,
+            "_cancelled": False,
+        }
+        with web_server.SCAN_LOCK:
+            web_server.SCAN_TASKS[fake_task["task_id"]] = fake_task
+        try:
+            # 周日 08:30 不应触发工作日自动停止
+            sun_dt = dt.datetime(2026, 11, 29, 8, 30, 5)
+            self.assertEqual(sun_dt.isoweekday(), 7)
+            self.assertIsNone(web_server._schedule_tick(self.server.cfg, now_dt=sun_dt))
+            self.assertFalse(fake_task["_cancelled"])
+
+            # 周一 08:30 触发自动停止，取消运行中任务并幂等不重复触发
+            mon_dt = dt.datetime(2026, 11, 30, 8, 30, 5)
+            self.assertEqual(mon_dt.isoweekday(), 1)
+            res_stop = web_server._schedule_tick(self.server.cfg, now_dt=mon_dt)
+            self.assertIsNotNone(res_stop)
+            self.assertTrue(res_stop["auto_stopped"])
+            self.assertIn("220001-overnight", res_stop["stopped_tasks"])
+            self.assertTrue(fake_task["_cancelled"])
+            self.assertIsNone(web_server._schedule_tick(self.server.cfg, now_dt=mon_dt))
+        finally:
+            with web_server.SCAN_LOCK:
+                web_server.SCAN_TASKS.pop("220001-overnight", None)
+
+        # 2. 验证按批次 + 等级 / 项目聚合输出《AI代码质量审查报告》及 Word 导出
+        code, filt_p0 = sa.request("GET", "/api/reports/2026-11-24/cur5/_filtered?level=P0")
+        self.assertEqual(code, 200)
+        self.assertEqual(filt_p0["type"], "filtered")
+        self.assertEqual(filt_p0["issue_count"], 1)
+        self.assertEqual(filt_p0["issues"][0]["level"], "P0")
+        self.assertIn("# AI代码质量审查报告", filt_p0["markdown"])
+        self.assertIn("内网接口缺少鉴权注解", filt_p0["markdown"])
+        self.assertNotIn("日志打印疑似敏感参数", filt_p0["markdown"])
+
+        code, docx_raw = sa.request_raw("GET", "/api/reports/2026-11-24/cur5/_filtered/docx?level=P0&project_id=proj-a")
+        self.assertEqual(code, 200)
+        self.assertTrue(docx_raw.startswith(b"PK\x03\x04"))
+
+        # 3. 验证代码检查记录台账：工作日时限计算、筛选、手动填报、跨批次同指纹继承与 Excel 导出
+        self.assertEqual(platform_db.calc_planned_due_date("2026-11-30", "P0"), "2026-12-07")
+        self.assertEqual(platform_db.calc_planned_due_date("2026-11-30", "P1"), "2026-12-14")
+        self.assertEqual(platform_db.calc_planned_due_date("2026-11-30", "P2"), "2026-12-21")
+
+        code, led = sa.request("GET", "/api/ledger?batch=2026-11-24%20/%20cur5")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(led["items"]), 2)
+        p0_row = next(x for x in led["items"] if x["level"] == "P0")
+        self.assertEqual(p0_row["dimension"], "稳定性")  # 4.1 属于维度 4 稳定性
+        # 同指纹问题首次出现在 2025-01-01，继承其原始 5 工作日时限（2025-01-08），防止重扫不断推迟截止日
+        self.assertEqual(p0_row["planned_due_date"], platform_db.calc_planned_due_date("2025-01-01", "P0"))
+        self.assertEqual(p0_row["need_fix"], "是")
+        self.assertEqual(p0_row["is_fixed"], "否")
+
+        # 人工修改计划时间、标记完成与备注
+        code, upd = sa.request("POST", f"/api/ledger/{p0_row['id']}/update", {
+            "planned_due_date": "2026-12-05",
+            "is_fixed": "是",
+            "actual_fix_date": "2026-12-01",
+            "remark": "已补充鉴权注解并通过复测",
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(upd["item"]["is_fixed"], "是")
+        self.assertEqual(upd["item"]["planned_due_date"], "2026-12-05")
+
+        # 写入一个新批次 2026-12-01 / cur6 包含相同指纹问题，验证跨批次自动继承人工填报
+        self._seed_run("2026-12-01", "cur6", include_report=True)
+        code, led_new = sa.request("GET", "/api/ledger?batch=2026-12-01%20/%20cur6&level=P0")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(led_new["items"]), 1)
+        inherited_row = led_new["items"][0]
+        self.assertEqual(inherited_row["planned_due_date"], "2026-12-05")
+        self.assertEqual(inherited_row["is_fixed"], "是")
+        self.assertEqual(inherited_row["actual_fix_date"], "2026-12-01")
+        self.assertEqual(inherited_row["remark"], "已补充鉴权注解并通过复测")
+
+        # 导出 Excel (.xlsx) 并核对 13 列模板表头完全一致
+        code, xlsx_raw = sa.request_raw("GET", "/api/ledger/export?format=xlsx&batch=2026-12-01%20/%20cur6&level=P0")
+        self.assertEqual(code, 200)
+        self.assertTrue(xlsx_raw.startswith(b"PK\x03\x04"))
+        with _zipfile.ZipFile(_io.BytesIO(xlsx_raw)) as xz:
+            sheet_xml = xz.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            for header in (
+                "序号", "检查批次号", "项目名称", "负责人", "质量八性", "检查项",
+                "问题等级", "问题明细", "是否需整改", "整改计划完成时间",
+                "是否整改完成", "整改实际完成时间", "备注",
+            ):
+                self.assertIn(header, sheet_xml)
+            self.assertIn("已补充鉴权注解并通过复测", sheet_xml)
+
 
 if __name__ == "__main__":
     unittest.main()

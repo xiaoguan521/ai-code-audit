@@ -1,0 +1,794 @@
+import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardList,
+  Download,
+  Edit3,
+  FileSpreadsheet,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  X,
+} from "lucide-react";
+import { api } from "../api";
+import type { AuthUser, LedgerEntry, LedgerResponse } from "../types";
+
+interface Props {
+  currentUser: AuthUser;
+  onOpenReport?: (date: string, runId: string, target: string) => void;
+}
+
+const LEVEL_COLOR: Record<string, string> = {
+  P0: "var(--critical)",
+  P1: "var(--serious)",
+  P2: "var(--warning)",
+  P3: "var(--accent)",
+};
+
+export function LedgerPage({ currentUser, onOpenReport }: Props) {
+  const isAdmin = currentUser.role === "superadmin" || currentUser.role === "admin";
+  const [data, setData] = useState<LedgerResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // 全部 9 项筛选条件
+  const [batch, setBatch] = useState("");
+  const [level, setLevel] = useState("");
+  const [project, setProject] = useState("");
+  const [dimension, setDimension] = useState("");
+  const [itemFilter, setItemFilter] = useState("");
+  const [query, setQuery] = useState("");
+  const [plannedFrom, setPlannedFrom] = useState("");
+  const [plannedTo, setPlannedTo] = useState("");
+  const [isFixed, setIsFixed] = useState("");
+  const [actualFrom, setActualFrom] = useState("");
+  const [actualTo, setActualTo] = useState("");
+  const [overdueOnly, setOverdueOnly] = useState(false);
+
+  // 分页
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+
+  // 编辑弹窗
+  const [editTarget, setEditTarget] = useState<LedgerEntry | null>(null);
+  const [editNeedFix, setEditNeedFix] = useState("是");
+  const [editPlannedDue, setEditPlannedDue] = useState("");
+  const [editIsFixed, setEditIsFixed] = useState("否");
+  const [editActualDate, setEditActualDate] = useState("");
+  const [editRemark, setEditRemark] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  const flashNotice = (msg: string) => {
+    setNotice(msg);
+    setTimeout(() => setNotice((cur) => (cur === msg ? null : cur)), 3200);
+  };
+
+  const filterParams = useMemo(
+    () => ({
+      batch,
+      level,
+      project: project.trim(),
+      dimension,
+      item: itemFilter.trim(),
+      q: query.trim(),
+      planned_from: plannedFrom,
+      planned_to: plannedTo,
+      is_fixed: isFixed,
+      actual_from: actualFrom,
+      actual_to: actualTo,
+      overdue: overdueOnly,
+    }),
+    [batch, level, project, dimension, itemFilter, query, plannedFrom, plannedTo, isFixed, actualFrom, actualTo, overdueOnly]
+  );
+
+  const hasFilters = Boolean(
+    batch ||
+      level ||
+      project.trim() ||
+      dimension ||
+      itemFilter.trim() ||
+      query.trim() ||
+      plannedFrom ||
+      plannedTo ||
+      isFixed ||
+      actualFrom ||
+      actualTo ||
+      overdueOnly
+  );
+
+  const loadLedger = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.ledger(filterParams);
+      setData(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载代码检查台账失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [filterParams]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadLedger();
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [loadLedger]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [filterParams, pageSize]);
+
+  const resetFilters = () => {
+    setBatch("");
+    setLevel("");
+    setProject("");
+    setDimension("");
+    setItemFilter("");
+    setQuery("");
+    setPlannedFrom("");
+    setPlannedTo("");
+    setIsFixed("");
+    setActualFrom("");
+    setActualTo("");
+    setOverdueOnly(false);
+  };
+
+  const handleSync = async () => {
+    setSyncing(true);
+    setError(null);
+    try {
+      const res = await api.syncLedger();
+      flashNotice(`台账同步完成：扫描 ${res.synced_batches} 个批次，新增 ${res.inserted} 条（其中继承历史填报 ${res.inherited} 条）`);
+      await loadLedger();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "同步台账失败");
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleExport = async (fmt: "xlsx" | "csv") => {
+    setExporting(true);
+    setError(null);
+    try {
+      await api.downloadLedgerExport(fmt, filterParams);
+      flashNotice(`已导出 ${data?.items.length ?? 0} 条台账记录 (${fmt.toUpperCase()})`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "导出台账失败");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const openEditModal = (entry: LedgerEntry) => {
+    setEditTarget(entry);
+    setEditNeedFix(entry.need_fix || "是");
+    setEditPlannedDue(entry.planned_due_date || "");
+    setEditIsFixed(entry.is_fixed || "否");
+    setEditActualDate(entry.actual_fix_date || "");
+    setEditRemark(entry.remark || "");
+    setEditError(null);
+  };
+
+  const handleSaveEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editTarget) return;
+    setSaving(true);
+    setEditError(null);
+    try {
+      await api.updateLedgerEntry(editTarget.id, {
+        need_fix: editNeedFix,
+        planned_due_date: editPlannedDue.trim(),
+        is_fixed: editIsFixed,
+        actual_fix_date: editActualDate.trim(),
+        remark: editRemark.trim(),
+      });
+      setEditTarget(null);
+      flashNotice(`已更新台账记录「${editTarget.project_name} · ${editTarget.item_id}」`);
+      await loadLedger();
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : "保存台账失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleQuickMarkFixed = async (entry: LedgerEntry) => {
+    const today = data?.today || new Date().toISOString().slice(0, 10);
+    setSaving(true);
+    setError(null);
+    try {
+      await api.updateLedgerEntry(entry.id, {
+        is_fixed: "是",
+        actual_fix_date: entry.actual_fix_date || today,
+      });
+      flashNotice(`已标记「${entry.project_name} · ${entry.item_id}」为整改完成`);
+      await loadLedger();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "标记完成失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const items = data?.items ?? [];
+  const summary = data?.summary ?? { total: 0, p0: 0, p1: 0, p2_p3: 0, fixed: 0, unfixed: 0, overdue: 0 };
+  const opts = data?.filter_options ?? { batches: [], projects: [], dimensions: [], items: [] };
+  const today = data?.today || new Date().toISOString().slice(0, 10);
+
+  const totalPages = pageSize <= 0 ? 1 : Math.max(1, Math.ceil(items.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedItems = useMemo(() => {
+    if (pageSize <= 0) return items;
+    const start = (safePage - 1) * pageSize;
+    return items.slice(start, start + pageSize);
+  }, [items, safePage, pageSize]);
+
+  const pageOffset = pageSize <= 0 ? 0 : (safePage - 1) * pageSize;
+
+  return (
+    <div style={{ display: "grid", gap: 14 }}>
+      {/* 顶部 6 张指标卡片 */}
+      <div className="tiles">
+        <div className="card kpi-static">
+          <div className="tile-label">
+            <span>台账记录总数</span>
+            <span className="kpi-badge-static">统计</span>
+          </div>
+          <div className="tile-value">{summary.total}</div>
+          <div className="tile-note">P0 +5工作日 · P1 +10工作日 · P2/P3 +15工作日</div>
+        </div>
+        <div
+          className={`card kpi-clickable tone-critical ${level === "P0" ? "active" : ""}`}
+          onClick={() => setLevel((v) => (v === "P0" ? "" : "P0"))}
+        >
+          <div className="tile-label">
+            <span>P0 致命问题</span>
+            <span className={`kpi-badge-filter ${level === "P0" ? "active" : ""}`}>{level === "P0" ? "已筛选" : "可筛选"}</span>
+          </div>
+          <div className="tile-value" style={{ color: summary.p0 > 0 ? "var(--critical)" : undefined }}>
+            {summary.p0}
+          </div>
+          <div className="tile-note">整改时限：一周内（5 个工作日）</div>
+        </div>
+        <div
+          className={`card kpi-clickable tone-warning ${level === "P1" ? "active" : ""}`}
+          onClick={() => setLevel((v) => (v === "P1" ? "" : "P1"))}
+        >
+          <div className="tile-label">
+            <span>P1 严重问题</span>
+            <span className={`kpi-badge-filter ${level === "P1" ? "active" : ""}`}>{level === "P1" ? "已筛选" : "可筛选"}</span>
+          </div>
+          <div className="tile-value" style={{ color: summary.p1 > 0 ? "var(--serious)" : undefined }}>
+            {summary.p1}
+          </div>
+          <div className="tile-note">整改时限：两周内（10 个工作日）</div>
+        </div>
+        <div
+          className={`card kpi-clickable ${level === "P2_P3" ? "active" : ""}`}
+          onClick={() => setLevel((v) => (v === "P2_P3" ? "" : "P2_P3"))}
+        >
+          <div className="tile-label">
+            <span>P2 / P3 问题</span>
+            <span className={`kpi-badge-filter ${level === "P2_P3" ? "active" : ""}`}>
+              {level === "P2_P3" ? "已筛选" : "可筛选"}
+            </span>
+          </div>
+          <div className="tile-value">{summary.p2_p3}</div>
+          <div className="tile-note">整改时限：三周内（15 个工作日）</div>
+        </div>
+        <div
+          className={`card kpi-clickable tone-critical ${overdueOnly ? "active" : ""}`}
+          onClick={() => setOverdueOnly((v) => !v)}
+        >
+          <div className="tile-label">
+            <span>已逾期未整改</span>
+            <span className={`kpi-badge-filter ${overdueOnly ? "active" : ""}`}>{overdueOnly ? "已筛选" : "可筛选"}</span>
+          </div>
+          <div className="tile-value" style={{ color: summary.overdue > 0 ? "var(--critical)" : undefined }}>
+            {summary.overdue}
+          </div>
+          <div className="tile-note">待整改共 {summary.unfixed} 项 · 点击仅看逾期</div>
+        </div>
+        <div
+          className={`card kpi-clickable ${isFixed === "是" ? "active" : ""}`}
+          onClick={() => setIsFixed((v) => (v === "是" ? "" : "是"))}
+        >
+          <div className="tile-label">
+            <span>已完成整改</span>
+            <span className={`kpi-badge-filter ${isFixed === "是" ? "active" : ""}`}>
+              {isFixed === "是" ? "已筛选" : "可筛选"}
+            </span>
+          </div>
+          <div className="tile-value" style={{ color: summary.fixed > 0 ? "var(--good)" : undefined }}>
+            {summary.fixed}
+          </div>
+          <div className="tile-note">跨批次同问题自动继承历史填报状态</div>
+        </div>
+      </div>
+
+      {error && (
+        <div className="card" style={{ borderColor: "var(--critical)", color: "var(--critical)" }}>
+          {error}
+        </div>
+      )}
+
+      {/* 主表卡片 */}
+      <div className="card">
+        <div className="card-title" style={{ flexWrap: "wrap" }}>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <ClipboardList size={15} /> 代码检查记录台账（共 {items.length} 条）
+          </span>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {isAdmin && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={syncing || loading}
+                onClick={() => void handleSync()}
+                title="强制从全部批次报告重新扫描同步台账（保留已有人工填报）"
+              >
+                <RefreshCw size={13} /> {syncing ? "同步中…" : "同步全部批次"}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              disabled={exporting || items.length === 0}
+              onClick={() => void handleExport("xlsx")}
+              title="按当前筛选结果导出标准 13 列 Excel (.xlsx) 台账"
+            >
+              <FileSpreadsheet size={13} /> 导出 Excel (.xlsx)
+            </button>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              disabled={exporting || items.length === 0}
+              onClick={() => void handleExport("csv")}
+            >
+              <Download size={13} /> 导出 CSV
+            </button>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              disabled={loading}
+              onClick={() => void loadLedger()}
+            >
+              <RefreshCw size={13} /> 刷新
+            </button>
+          </div>
+        </div>
+
+        {notice && (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--good)", marginBottom: 10 }}>
+            <Check size={14} /> {notice}
+          </div>
+        )}
+
+        {/* 筛选条第 1 行：批次、等级、项目、质量八性、检查项、问题明细 */}
+        <div className="filters" style={{ marginBottom: 8 }}>
+          <select value={batch} onChange={(e) => setBatch(e.target.value)} style={{ maxWidth: 220 }}>
+            <option value="">全部检查批次 ({opts.batches.length})</option>
+            {opts.batches.map((b) => (
+              <option key={b} value={b}>
+                {b}
+              </option>
+            ))}
+          </select>
+
+          <select value={level} onChange={(e) => setLevel(e.target.value)}>
+            <option value="">全部等级</option>
+            <option value="P0">P0</option>
+            <option value="P1">P1</option>
+            <option value="P2_P3">P2/P3</option>
+            <option value="P2">仅 P2</option>
+            <option value="P3">仅 P3</option>
+          </select>
+
+          <input
+            list="ledger-project-list"
+            placeholder="项目名称 / ID"
+            value={project}
+            onChange={(e) => setProject(e.target.value)}
+            style={{ width: 170 }}
+          />
+          <datalist id="ledger-project-list">
+            {opts.projects.map((p) => (
+              <option key={p.project_id} value={p.project_name} />
+            ))}
+          </datalist>
+
+          <select value={dimension} onChange={(e) => setDimension(e.target.value)}>
+            <option value="">全部质量八性</option>
+            {opts.dimensions.map((d) => (
+              <option key={d} value={d}>
+                {d}
+              </option>
+            ))}
+          </select>
+
+          <input
+            list="ledger-item-list"
+            placeholder="检查项（如 6.1 / 注入）"
+            value={itemFilter}
+            onChange={(e) => setItemFilter(e.target.value)}
+            style={{ width: 165 }}
+          />
+          <datalist id="ledger-item-list">
+            {opts.items.map((it) => (
+              <option key={it.item_id} value={it.item_id}>
+                {it.item_id} {it.item_name}
+              </option>
+            ))}
+          </datalist>
+
+          <input
+            placeholder="模糊查询问题明细 / 负责人 / 备注…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            style={{ minWidth: 210, flex: "1 1 210px", maxWidth: 320 }}
+          />
+        </div>
+
+        {/* 筛选条第 2 行：整改计划时间、是否整改完成、实际完成时间、逾期筛选 */}
+        <div className="filters">
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12 }}>
+            <span className="muted">计划完成</span>
+            <input type="date" value={plannedFrom} onChange={(e) => setPlannedFrom(e.target.value)} style={{ width: 132 }} />
+            <span className="muted">至</span>
+            <input type="date" value={plannedTo} onChange={(e) => setPlannedTo(e.target.value)} style={{ width: 132 }} />
+          </label>
+
+          <select value={isFixed} onChange={(e) => setIsFixed(e.target.value)}>
+            <option value="">是否整改完成（全部）</option>
+            <option value="否">否（未完成）</option>
+            <option value="是">是（已完成）</option>
+          </select>
+
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12 }}>
+            <span className="muted">实际完成</span>
+            <input type="date" value={actualFrom} onChange={(e) => setActualFrom(e.target.value)} style={{ width: 132 }} />
+            <span className="muted">至</span>
+            <input type="date" value={actualTo} onChange={(e) => setActualTo(e.target.value)} style={{ width: 132 }} />
+          </label>
+
+          <button
+            type="button"
+            className={`weekday-btn ${overdueOnly ? "active" : ""}`}
+            onClick={() => setOverdueOnly((v) => !v)}
+          >
+            <AlertTriangle size={12} style={{ marginRight: 4, verticalAlign: "-2px" }} />
+            仅看已逾期
+          </button>
+
+          {hasFilters && (
+            <button type="button" className="btn" style={{ padding: "4px 9px", fontSize: 12 }} onClick={resetFilters}>
+              <RotateCcw size={12} /> 清空筛选
+            </button>
+          )}
+        </div>
+
+        {/* 13 列标准台账表 */}
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th className="num" style={{ width: 48 }}>序号</th>
+                <th style={{ minWidth: 150 }}>检查批次号</th>
+                <th style={{ minWidth: 155 }}>项目名称</th>
+                <th style={{ minWidth: 80 }}>负责人</th>
+                <th style={{ minWidth: 92 }}>质量八性</th>
+                <th style={{ minWidth: 130 }}>检查项</th>
+                <th style={{ width: 72 }}>问题等级</th>
+                <th style={{ minWidth: 260 }}>问题明细</th>
+                <th style={{ width: 84 }}>是否需整改</th>
+                <th style={{ minWidth: 122 }}>整改计划完成时间</th>
+                <th style={{ width: 92 }}>是否整改完成</th>
+                <th style={{ minWidth: 118 }}>整改实际完成时间</th>
+                <th style={{ minWidth: 130 }}>备注</th>
+                <th className="sticky-action-col" style={{ width: 122 }}>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pagedItems.map((it, idx) => {
+                const isOverdue =
+                  it.need_fix === "是" &&
+                  it.is_fixed !== "是" &&
+                  Boolean(it.planned_due_date) &&
+                  it.planned_due_date < today;
+                return (
+                  <tr key={it.id} style={{ opacity: it.need_fix === "否" ? 0.65 : 1 }}>
+                    <td className="num">{pageOffset + idx + 1}</td>
+                    <td>
+                      <div style={{ fontSize: 12, fontWeight: 500 }}>{it.run_date}</div>
+                      <div className="muted" style={{ fontSize: 11 }}>{it.run_id}</div>
+                    </td>
+                    <td>
+                      <div
+                        style={{ fontWeight: 600, cursor: onOpenReport ? "pointer" : undefined }}
+                        title="点击查看该项目审查报告"
+                        onClick={() => onOpenReport && onOpenReport(it.run_date, it.run_id, it.project_id)}
+                      >
+                        {it.project_name}
+                      </div>
+                      <div className="muted" style={{ fontSize: 11.5 }}>{it.department || it.project_id}</div>
+                    </td>
+                    <td>{it.owner || "—"}</td>
+                    <td>{it.dimension || "—"}</td>
+                    <td style={{ whiteSpace: "normal", maxWidth: 170 }}>
+                      <span style={{ fontWeight: 600 }}>{it.item_id}</span>
+                      {it.item_name && <span className="muted"> {it.item_name}</span>}
+                    </td>
+                    <td>
+                      <span className="chip" style={{ borderColor: LEVEL_COLOR[it.level] || "var(--border)", color: LEVEL_COLOR[it.level] }}>
+                        {it.level}
+                      </span>
+                    </td>
+                    <td style={{ whiteSpace: "normal", maxWidth: 340, fontSize: 12.5, lineHeight: 1.45 }} title={it.detail}>
+                      <div style={{ fontWeight: 500 }}>{it.title || it.detail}</div>
+                      {it.detail && it.detail !== it.title && (
+                        <div className="muted" style={{ fontSize: 11.5, marginTop: 2, wordBreak: "break-word" }}>
+                          {it.detail.length > 120 ? `${it.detail.slice(0, 120)}…` : it.detail}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <span className="chip">
+                        <span
+                          className="chip-dot"
+                          style={{ background: it.need_fix === "是" ? "var(--warning)" : "var(--neutral)" }}
+                        />
+                        {it.need_fix}
+                      </span>
+                    </td>
+                    <td>
+                      <div style={{ fontVariantNumeric: "tabular-nums", color: isOverdue ? "var(--critical)" : undefined, fontWeight: isOverdue ? 600 : 400 }}>
+                        {it.planned_due_date || "—"}
+                      </div>
+                      {isOverdue && (
+                        <div style={{ fontSize: 11, color: "var(--critical)", fontWeight: 600 }}>已逾期</div>
+                      )}
+                    </td>
+                    <td>
+                      <span className="chip">
+                        <span
+                          className="chip-dot"
+                          style={{ background: it.is_fixed === "是" ? "var(--good)" : "var(--critical)" }}
+                        />
+                        {it.is_fixed}
+                      </span>
+                    </td>
+                    <td style={{ fontVariantNumeric: "tabular-nums" }}>
+                      {it.actual_fix_date || <span className="muted">—</span>}
+                    </td>
+                    <td style={{ whiteSpace: "normal", maxWidth: 180, fontSize: 12 }}>
+                      {it.remark ? (
+                        <span title={it.remark}>{it.remark.length > 50 ? `${it.remark.slice(0, 50)}…` : it.remark}</span>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </td>
+                    <td className="sticky-action-col">
+                      <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "nowrap" }}>
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "3px 7px", fontSize: 12 }}
+                          onClick={() => openEditModal(it)}
+                        >
+                          <Edit3 size={11} /> 填报
+                        </button>
+                        {it.is_fixed !== "是" && it.need_fix === "是" && (
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "3px 7px", fontSize: 12, color: "var(--good)" }}
+                            disabled={saving}
+                            title="一键标记整改完成（自动填入今日日期）"
+                            onClick={() => void handleQuickMarkFixed(it)}
+                          >
+                            <CheckCircle2 size={12} />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {pagedItems.length === 0 && (
+                <tr>
+                  <td colSpan={14} className="muted" style={{ textAlign: "center", padding: 28 }}>
+                    {loading ? "正在加载台账记录…" : "暂无符合条件的台账记录"}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* 分页条 */}
+        {items.length > 0 && (
+          <div className="pagination-bar">
+            <span className="muted" style={{ fontSize: 12 }}>
+              显示第 {pageOffset + 1}–{Math.min(items.length, pageOffset + pagedItems.length)} 条，共 {items.length} 条
+            </span>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <select
+                value={pageSize}
+                onChange={(e) => setPageSize(Number(e.target.value))}
+                style={{ fontSize: 12, padding: "3px 6px" }}
+              >
+                <option value={50}>50 条/页</option>
+                <option value={100}>100 条/页</option>
+                <option value={200}>200 条/页</option>
+                <option value={0}>全部显示</option>
+              </select>
+              {pageSize > 0 && totalPages > 1 && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "3px 8px", fontSize: 12 }}
+                    disabled={safePage <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  >
+                    <ChevronLeft size={13} />
+                  </button>
+                  <span style={{ fontSize: 12 }}>
+                    {safePage} / {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "3px 8px", fontSize: 12 }}
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  >
+                    <ChevronRight size={13} />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 整改填报弹窗 */}
+      {editTarget &&
+        createPortal(
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ledger-edit-modal-title"
+            onClick={() => !saving && setEditTarget(null)}
+          >
+            <div
+              className="modal-dialog"
+              style={{ width: "min(560px, 94vw)" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+                <div id="ledger-edit-modal-title" style={{ fontSize: 16, fontWeight: 700 }}>
+                  整改状态填报 · {editTarget.project_name}
+                </div>
+                <button
+                  type="button"
+                  className="confirm-close-btn"
+                  disabled={saving}
+                  onClick={() => setEditTarget(null)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  background: "var(--bg-2)",
+                  fontSize: 12.5,
+                  marginBottom: 14,
+                  lineHeight: 1.5,
+                }}
+              >
+                <div>
+                  <b>{editTarget.level}</b> · {editTarget.dimension} · {editTarget.item_id} {editTarget.item_name}
+                </div>
+                <div className="muted" style={{ marginTop: 4 }}>
+                  {editTarget.detail}
+                </div>
+              </div>
+
+              <form onSubmit={(e) => void handleSaveEdit(e)} style={{ display: "grid", gap: 12 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                  <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
+                    <span style={{ fontWeight: 600 }}>是否需整改</span>
+                    <select value={editNeedFix} onChange={(e) => setEditNeedFix(e.target.value)}>
+                      <option value="是">是（需整改）</option>
+                      <option value="否">否（不需整改 / 豁免）</option>
+                    </select>
+                  </label>
+                  <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
+                    <span style={{ fontWeight: 600 }}>整改计划完成时间（可改）</span>
+                    <input
+                      type="date"
+                      value={editPlannedDue}
+                      onChange={(e) => setEditPlannedDue(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                  <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
+                    <span style={{ fontWeight: 600 }}>是否整改完成</span>
+                    <select
+                      value={editIsFixed}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setEditIsFixed(v);
+                        if (v === "是" && !editActualDate) {
+                          setEditActualDate(today);
+                        }
+                      }}
+                    >
+                      <option value="否">否（未完成）</option>
+                      <option value="是">是（已完成）</option>
+                    </select>
+                  </label>
+                  <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
+                    <span style={{ fontWeight: 600 }}>整改实际完成时间</span>
+                    <input
+                      type="date"
+                      value={editActualDate}
+                      onChange={(e) => setEditActualDate(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
+                  <span style={{ fontWeight: 600 }}>备注</span>
+                  <textarea
+                    rows={3}
+                    value={editRemark}
+                    onChange={(e) => setEditRemark(e.target.value)}
+                    placeholder="填写整改方案、提交记录、延期或豁免说明…"
+                    maxLength={500}
+                  />
+                </label>
+
+                {editError && (
+                  <div style={{ color: "var(--critical)", fontSize: 12.5 }}>{editError}</div>
+                )}
+
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button type="button" className="btn" disabled={saving} onClick={() => setEditTarget(null)}>
+                    取消
+                  </button>
+                  <button type="submit" className="btn btn-primary" disabled={saving}>
+                    <Save size={14} /> {saving ? "保存中…" : "保存填报"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
+    </div>
+  );
+}

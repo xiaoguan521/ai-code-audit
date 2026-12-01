@@ -44,6 +44,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
   const [exportBusy, setExportBusy] = useState(false);
 
   const [levelFilter, setLevelFilter] = useState("");
+  const [reportLevel, setReportLevel] = useState<"" | "P0" | "P1" | "P2_P3">("");
   const [triageFilter, setTriageFilter] = useState("");
   const [issueQuery, setIssueQuery] = useState("");
   const [projectSearch, setProjectSearch] = useState("");
@@ -96,9 +97,28 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
       .catch(() => setRunDetail(null));
   }, [date, runId, isAdmin]);
 
+  const isFilteredReportMode = Boolean(reportLevel);
+
   useEffect(() => {
-    if (!date || !runId || !target) return;
+    if (!date || !runId) return;
     setError(null);
+    if (isFilteredReportMode) {
+      const pidParam = target && target !== "_summary" ? target : "";
+      const qParam = pidParam ? "" : projectSearch.trim();
+      api
+        .filteredBatchReport(date, runId, {
+          level: reportLevel,
+          project_id: pidParam || undefined,
+          q: qParam || undefined,
+        })
+        .then(setReport)
+        .catch((err) => {
+          setReport(null);
+          setError(err instanceof Error ? err.message : "加载筛选聚合报告失败");
+        });
+      return;
+    }
+    if (!target) return;
     api
       .report(date, runId, target)
       .then(setReport)
@@ -106,7 +126,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
         setReport(null);
         setError(err instanceof Error ? err.message : "加载报告失败");
       });
-  }, [date, runId, target]);
+  }, [date, runId, target, reportLevel, projectSearch, isFilteredReportMode]);
 
   const { html, toc } = useMemo(() => {
     if (!report?.markdown) return { html: "", toc: [] as TocItem[] };
@@ -190,6 +210,13 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
 
   const handleDownloadMd = () => {
     if (!report?.markdown) return;
+    if (isFilteredReportMode) {
+      const parts = ["AI代码质量审查报告", date, runId];
+      if (target && target !== "_summary") parts.push(target);
+      if (reportLevel) parts.push(reportLevel.replace("_", "-"));
+      downloadMarkdown(parts.join("_"), report.markdown);
+      return;
+    }
     downloadMarkdown(`${date}_${target === "_summary" ? "summary" : target}`, report.markdown);
   };
 
@@ -199,6 +226,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
     setError(null);
     try {
       const res = await api.generateSummary(date, runId);
+      setReportLevel("");
       setTarget("_summary");
       setReport({ type: "summary", date, run_id: runId, markdown: res.markdown });
     } catch (err) {
@@ -209,11 +237,20 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
   };
 
   const handleDownloadDocx = async (refresh = false) => {
-    if (!date || !runId || !target) return;
+    if (!date || !runId) return;
     setExportBusy(true);
     setError(null);
     try {
-      await api.downloadReportDocx(date, runId, target, refresh);
+      if (isFilteredReportMode) {
+        const pidParam = target && target !== "_summary" ? target : "";
+        await api.downloadFilteredBatchReportDocx(date, runId, {
+          level: reportLevel,
+          project_id: pidParam || undefined,
+          q: pidParam ? undefined : projectSearch.trim() || undefined,
+        });
+      } else if (target) {
+        await api.downloadReportDocx(date, runId, target, refresh);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "导出 Word 失败");
     } finally {
@@ -223,7 +260,9 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
 
   const handleExportPdf = () => {
     if (!report?.markdown) return;
-    const base = `${date}_${target === "_summary" ? "summary" : target}`;
+    const base = isFilteredReportMode
+      ? `AI代码质量审查报告_${date}_${runId}_${reportLevel.replace("_", "-")}`
+      : `${date}_${target === "_summary" ? "summary" : target}`;
     let banner = "";
     if (report.type === "project") {
       const totalStr = report.scores?.total != null ? report.scores.total.toFixed(1) : "暂不评分";
@@ -232,33 +271,61 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
       banner = `<div class="pdf-meta-banner"><b>${escapeHtml(report.project_id || target)}</b> · 批次 ${escapeHtml(
         `${date} / ${runId}`
       )} · 总评分 ${escapeHtml(totalStr)}（${escapeHtml(gradeStr)}） · 安全评分 ${escapeHtml(secStr)}</div>`;
+    } else if (report.type === "filtered") {
+      banner = `<div class="pdf-meta-banner"><b>AI代码质量审查报告</b> · 批次 ${escapeHtml(
+        `${date} / ${runId}`
+      )} · 等级 ${escapeHtml(report.level_label || reportLevel)} · 命中 ${report.issue_count ?? 0} 条问题</div>`;
     }
     exportHtmlToPdf(base, banner + html);
   };
 
   const handleExportIssuesCsv = () => {
     if (!report?.issues) return;
-    const header = ["ID", "等级", "检查项", "处置状态", "处置说明", "问题标题", "证据", "影响", "修复建议", "工作量"];
+    const isAgg = report.type === "filtered";
+    const header = isAgg
+      ? ["项目名称", "项目ID", "部门", "负责人", "编号", "等级", "质量八性", "检查项", "问题标题", "证据", "影响", "修复建议", "工作量"]
+      : ["ID", "等级", "检查项", "处置状态", "处置说明", "问题标题", "证据", "影响", "修复建议", "工作量"];
+    const sourceList = isAgg ? report.issues : filteredIssues;
     const lines = [
       header.join(","),
-      ...filteredIssues.map((i) =>
-        [
-          i.issue_id,
-          i.level,
-          i.item_id,
-          TRIAGE_META[i.triage_status || "open"].label,
-          i.triage_reason || "",
-          i.title,
-          i.evidence_text,
-          i.impact,
-          i.suggestion,
-          i.effort,
-        ]
+      ...sourceList.map((i) =>
+        (isAgg
+          ? [
+              i.project_name || "",
+              i.project_id || "",
+              i.department || "",
+              i.owner || "",
+              i.issue_id,
+              i.level,
+              i.dimension || "",
+              `${i.item_id} ${i.item_name || ""}`.trim(),
+              i.title,
+              i.evidence_text,
+              i.impact,
+              i.suggestion,
+              i.effort,
+            ]
+          : [
+              i.issue_id,
+              i.level,
+              i.item_id,
+              TRIAGE_META[i.triage_status || "open"].label,
+              i.triage_reason || "",
+              i.title,
+              i.evidence_text,
+              i.impact,
+              i.suggestion,
+              i.effort,
+            ]
+        )
           .map(csvCell)
           .join(",")
       ),
     ];
-    downloadBlob(`${date}_${target}_issues.csv`, "\ufeff" + lines.join("\n"), "text/csv;charset=utf-8");
+    const fname = isAgg
+      ? `AI代码质量审查问题_${date}_${runId}_${reportLevel.replace("_", "-")}.csv`
+      : `${date}_${target}_issues.csv`;
+    downloadBlob(fname, "\ufeff" + lines.join("\n"), "text/csv;charset=utf-8");
   };
 
   return (
@@ -283,15 +350,20 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
           </select>
 
           <input
-            placeholder="筛选报告项目…"
+            placeholder="按项目名称 / ID 筛选…"
             value={projectSearch}
             onChange={(e) => setProjectSearch(e.target.value)}
-            style={{ width: 150 }}
+            style={{ width: 170 }}
           />
 
-          <select value={target} onChange={(e) => setTarget(e.target.value)} style={{ maxWidth: 280 }}>
-            {isAdmin && <option value="_summary">跨项目汇总报告 (_summary.md)</option>}
-            {!isAdmin && visibleProjects.length === 0 && <option value="">暂无可阅读报告</option>}
+          <select value={target} onChange={(e) => setTarget(e.target.value)} style={{ maxWidth: 260 }}>
+            {isAdmin && (
+              <option value="_summary">
+                {isFilteredReportMode ? "该批次全部项目（按等级汇总）" : "跨项目汇总报告 (_summary.md)"}
+              </option>
+            )}
+            {!isAdmin && isFilteredReportMode && <option value="_summary">我负责的全部项目（按等级汇总）</option>}
+            {!isAdmin && !isFilteredReportMode && visibleProjects.length === 0 && <option value="">暂无可阅读报告</option>}
             {visibleProjects.map((p) => (
               <option key={p.project_id} value={p.project_id}>
                 {p.project_name || p.project_id} ({p.project_id})
@@ -299,32 +371,56 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
             ))}
           </select>
 
-          <button
-            className="btn"
-            style={{ padding: "6px 8px" }}
-            disabled={currentIdx <= 0}
-            title="上一份报告"
-            onClick={() => currentIdx > 0 && setTarget(targetOrder[currentIdx - 1])}
-          >
-            <ChevronLeft size={14} />
-          </button>
-          <button
-            className="btn"
-            style={{ padding: "6px 8px" }}
-            disabled={currentIdx < 0 || currentIdx >= targetOrder.length - 1}
-            title="下一份报告"
-            onClick={() =>
-              currentIdx >= 0 && currentIdx < targetOrder.length - 1 && setTarget(targetOrder[currentIdx + 1])
-            }
-          >
-            <ChevronRight size={14} />
-          </button>
+          <div className="weekday-group" title="按问题等级筛选并输出《AI代码质量审查报告》">
+            {(
+              [
+                ["", "完整报告"],
+                ["P0", "P0"],
+                ["P1", "P1"],
+                ["P2_P3", "P2/P3"],
+              ] as const
+            ).map(([val, label]) => (
+              <button
+                key={val || "all"}
+                type="button"
+                className={`weekday-btn ${reportLevel === val ? "active" : ""}`}
+                onClick={() => setReportLevel(val)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {!isFilteredReportMode && (
+            <>
+              <button
+                className="btn"
+                style={{ padding: "6px 8px" }}
+                disabled={currentIdx <= 0}
+                title="上一份报告"
+                onClick={() => currentIdx > 0 && setTarget(targetOrder[currentIdx - 1])}
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <button
+                className="btn"
+                style={{ padding: "6px 8px" }}
+                disabled={currentIdx < 0 || currentIdx >= targetOrder.length - 1}
+                title="下一份报告"
+                onClick={() =>
+                  currentIdx >= 0 && currentIdx < targetOrder.length - 1 && setTarget(targetOrder[currentIdx + 1])
+                }
+              >
+                <ChevronRight size={14} />
+              </button>
+            </>
+          )}
 
           <button className="btn" onClick={handleCopyLink} title="复制当前报告直达链接">
             {copied ? <Check size={14} /> : <Link2 size={14} />} {copied ? "已复制" : "复制链接"}
           </button>
 
-          {isAdmin && target === "_summary" && date && runId && (
+          {isAdmin && !isFilteredReportMode && target === "_summary" && date && runId && (
             <button
               className="btn btn-primary"
               disabled={exportBusy}
@@ -338,12 +434,12 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
           {report && (
             <>
               <button
-                className="btn"
+                className={`btn ${isFilteredReportMode ? "btn-primary" : ""}`}
                 disabled={exportBusy}
                 onClick={() => void handleDownloadDocx(false)}
                 title="导出为 Word (.docx) 文档"
               >
-                <FileText size={14} /> 下载 Word (.docx)
+                <FileText size={14} /> {isFilteredReportMode ? "导出筛选 Word (.docx)" : "下载 Word (.docx)"}
               </button>
               <button className="btn" onClick={handleDownloadMd}>
                 <Download size={14} /> 下载 Markdown
@@ -351,7 +447,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
               <button className="btn" onClick={handleExportPdf}>
                 <Printer size={14} /> 导出 PDF
               </button>
-              {report.type === "project" && (report.issues?.length ?? 0) > 0 && (
+              {(report.type === "project" || report.type === "filtered") && (report.issues?.length ?? 0) > 0 && (
                 <button className="btn" onClick={handleExportIssuesCsv}>
                   <Download size={14} /> 导出问题 CSV
                 </button>
@@ -376,6 +472,44 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
             </div>
           )}
         </div>
+        {isFilteredReportMode && report?.type === "filtered" && (
+          <div
+            style={{
+              marginTop: 10,
+              padding: "8px 12px",
+              borderRadius: 8,
+              border: "1px solid color-mix(in srgb, var(--accent) 40%, var(--border))",
+              background: "color-mix(in srgb, var(--accent) 7%, var(--bg-1))",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 8,
+              fontSize: 12.5,
+            }}
+          >
+            <span>
+              当前按 <b>批次 {date} / {runId}</b> + <b>{report.level_label}</b>
+              {target && target !== "_summary" ? (
+                <> + <b>指定项目 {target}</b></>
+              ) : projectSearch.trim() ? (
+                <> + <b>项目关键词「{projectSearch.trim()}」</b></>
+              ) : (
+                " + 全部项目"
+              )}
+              {" "}聚合输出《AI代码质量审查报告》：覆盖 <b>{report.project_count ?? 0}</b> 个项目，命中{" "}
+              <b>{report.matched_project_count ?? 0}</b> 个项目 / <b>{report.issue_count ?? 0}</b> 条问题。
+            </span>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "3px 9px", fontSize: 12 }}
+              onClick={() => setReportLevel("")}
+            >
+              返回完整报告
+            </button>
+          </div>
+        )}
       </div>
 
       {error && <div className="card muted">{error}</div>}
