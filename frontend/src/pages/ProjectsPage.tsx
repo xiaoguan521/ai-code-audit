@@ -1,9 +1,6 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  ArrowUpDown,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -40,7 +37,7 @@ interface Props {
   onScanStarted?: (taskId: string) => void;
 }
 
-type SortKey = "default" | "name" | "loc" | "stale";
+type SortKey = "default" | "name" | "department" | "loc" | "weekly_churn" | "stale";
 type SortDir = "asc" | "desc";
 
 interface ToastItem {
@@ -188,6 +185,10 @@ function buildProjectsCsv(list: CatalogProject[]): string {
     "仓库/分支异常原因",
     "最近校验时间",
     "代码量(LOC)",
+    "周代码修改量",
+    "周新增行",
+    "周删除行",
+    "周提交次数",
     "最后提交时间",
     "维护活跃度",
   ];
@@ -220,6 +221,10 @@ function buildProjectsCsv(list: CatalogProject[]): string {
         p.git_health_reason || "",
         p.git_checked_at ? p.git_checked_at.slice(0, 19).replace("T", " ") : "",
         p.loc_total != null ? p.loc_total : "",
+        p.weekly_churn_lines != null ? p.weekly_churn_lines : "",
+        p.weekly_added_lines != null ? p.weekly_added_lines : "",
+        p.weekly_deleted_lines != null ? p.weekly_deleted_lines : "",
+        p.weekly_commits != null ? p.weekly_commits : "",
         p.last_commit_at ? p.last_commit_at.slice(0, 10) : "",
         staleTxt,
       ]
@@ -415,9 +420,17 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
       if (sortKey === "name") {
         return factor * (a.project_name || a.project_id).localeCompare(b.project_name || b.project_id, "zh-Hans-CN");
       }
+      if (sortKey === "department") {
+        return factor * (a.department || "").localeCompare(b.department || "", "zh-Hans-CN");
+      }
       if (sortKey === "loc") {
         const av = a.loc_total ?? -1;
         const bv = b.loc_total ?? -1;
+        return factor * (av - bv);
+      }
+      if (sortKey === "weekly_churn") {
+        const av = a.weekly_churn_lines ?? -1;
+        const bv = b.weekly_churn_lines ?? -1;
         return factor * (av - bv);
       }
       if (sortKey === "stale") {
@@ -445,10 +458,23 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
   const stats = useMemo(() => {
     const activeScan = projects.filter((p) => p.status === "在研").length;
     const totalLoc = projects.reduce((acc, p) => acc + (p.loc_total || 0), 0);
+    const weeklyCollected = projects.filter((p) => p.weekly_churn_lines != null);
+    const totalWeeklyChurn = weeklyCollected.reduce((acc, p) => acc + (p.weekly_churn_lines || 0), 0);
+    const weeklyActiveCount = weeklyCollected.filter((p) => (p.weekly_churn_lines || 0) > 0).length;
     const critStale = projects.filter((p) => p.stale_level === "critical").length;
     const warnStale = projects.filter((p) => p.stale_level === "warning").length;
     const gitErrorCount = projects.filter((p) => p.git_health === "error").length;
-    return { total: projects.length, activeScan, totalLoc, critStale, warnStale, gitErrorCount };
+    return {
+      total: projects.length,
+      activeScan,
+      totalLoc,
+      weeklyCollectedCount: weeklyCollected.length,
+      totalWeeklyChurn,
+      weeklyActiveCount,
+      critStale,
+      warnStale,
+      gitErrorCount,
+    };
   }, [projects]);
 
   const filteredRemoteBranches = useMemo(() => {
@@ -461,7 +487,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
   const toggleSort = (key: Exclude<SortKey, "default">) => {
     if (sortKey !== key) {
       setSortKey(key);
-      setSortDir(key === "name" ? "asc" : "desc");
+      setSortDir(key === "name" || key === "department" ? "asc" : "desc");
     } else if (sortDir === "desc") {
       setSortDir("asc");
     } else {
@@ -469,10 +495,8 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
     }
   };
 
-  const renderSortIcon = (key: Exclude<SortKey, "default">) => {
-    if (sortKey !== key) return <ArrowUpDown size={12} className="muted" />;
-    return sortDir === "asc" ? <ArrowUp size={12} /> : <ArrowDown size={12} />;
-  };
+  const sortArrow = (key: Exclude<SortKey, "default">) =>
+    sortKey === key ? (sortDir === "asc" ? " ▲" : " ▼") : "";
 
   // 多选逻辑
   const allOnPageSelected =
@@ -724,10 +748,13 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
   const handleRefreshMetrics = async () => {
     setBusy(true);
     setMoreMenuOpen(false);
-    pushToast("info", "正在刷新已克隆仓库的代码量与最后提交时间…");
+    pushToast("info", "正在刷新已克隆仓库的代码量、近 7 天修改量与提交时间…");
     try {
       const res = await api.refreshProjectMetrics();
-      pushToast("success", `代码量刷新完成：更新 ${res.updated}/${res.scanned} 个已克隆仓库（未克隆 ${res.missing_repo} 个）`);
+      pushToast(
+        "success",
+        `指标刷新完成：更新 ${res.updated}/${res.scanned} 个已克隆仓库的代码量与周修改量（未克隆 ${res.missing_repo} 个）`
+      );
       await loadData();
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "刷新统计失败");
@@ -817,14 +844,17 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
 
   return (
     <div style={{ display: "grid", gap: 14 }}>
-      {/* 顶部统计指标（全卡片可点击联动筛选/排序） */}
+      {/* 顶部 6 张统计指标卡（与质量看板视觉统一，可筛选/排序卡片带角标提示） */}
       <div className="tiles">
         <div
           className={`card kpi-clickable ${statusFilter === "在研" ? "active" : ""}`}
           title="点击筛选在研（参与扫描）项目"
           onClick={() => setStatusFilter((v) => (v === "在研" ? "" : "在研"))}
         >
-          <div className="tile-label">{isAdmin ? "纳入管理项目" : "我负责的项目"}</div>
+          <div className="tile-label">
+            <span>{isAdmin ? "纳入管理项目" : "我负责的项目"}</span>
+            <span className="kpi-badge-filter">{statusFilter === "在研" ? "已筛选" : "可筛选"}</span>
+          </div>
           <div className="tile-value">{stats.total}</div>
           <div className="tile-note">在研参与扫描 {stats.activeScan} 个 · 点击筛选在研</div>
         </div>
@@ -833,16 +863,40 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
           title="点击按代码量从大到小排序"
           onClick={() => toggleSort("loc")}
         >
-          <div className="tile-label">已统计代码总量</div>
+          <div className="tile-label">
+            <span>已统计代码总量</span>
+            <span className="kpi-badge-filter">{sortKey === "loc" ? "已排序" : "可排序"}</span>
+          </div>
           <div className="tile-value">{stats.totalLoc > 0 ? formatLoc(stats.totalLoc) : "—"}</div>
           <div className="tile-note">点击按代码量排序定位大型仓库</div>
+        </div>
+        <div
+          className={`card kpi-clickable ${sortKey === "weekly_churn" ? "active" : ""}`}
+          title="点击按近 7 天代码修改量从大到小排序"
+          onClick={() => toggleSort("weekly_churn")}
+        >
+          <div className="tile-label">
+            <span>近 7 天代码修改量</span>
+            <span className="kpi-badge-filter">{sortKey === "weekly_churn" ? "已排序" : "可排序"}</span>
+          </div>
+          <div className="tile-value" style={{ color: stats.totalWeeklyChurn > 0 ? "var(--accent)" : undefined }}>
+            {stats.weeklyCollectedCount > 0 ? formatLoc(stats.totalWeeklyChurn) : "—"}
+          </div>
+          <div className="tile-note">
+            {stats.weeklyCollectedCount > 0
+              ? `近 7 天活跃项目 ${stats.weeklyActiveCount} 个 · 点击按修改量排序`
+              : "点击「刷新指标」或扫描后自动采集"}
+          </div>
         </div>
         <div
           className={`card kpi-clickable tone-critical ${staleFilter === "critical" ? "active" : ""}`}
           title="点击筛选严重停滞项目"
           onClick={() => setStaleFilter((v) => (v === "critical" ? "" : "critical"))}
         >
-          <div className="tile-label">严重长期未维护（≥{thresholds.critical_days}天）</div>
+          <div className="tile-label">
+            <span>严重长期未维护（≥{thresholds.critical_days}天）</span>
+            <span className="kpi-badge-filter">{staleFilter === "critical" ? "已筛选" : "可筛选"}</span>
+          </div>
           <div className="tile-value" style={{ color: stats.critStale > 0 ? "var(--critical)" : undefined }}>
             {stats.critStale}
           </div>
@@ -853,7 +907,10 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
           title="点击筛选久未更新预警项目"
           onClick={() => setStaleFilter((v) => (v === "warning" ? "" : "warning"))}
         >
-          <div className="tile-label">久未更新预警（≥{thresholds.warn_days}天）</div>
+          <div className="tile-label">
+            <span>久未更新预警（≥{thresholds.warn_days}天）</span>
+            <span className="kpi-badge-filter">{staleFilter === "warning" ? "已筛选" : "可筛选"}</span>
+          </div>
           <div className="tile-value" style={{ color: stats.warnStale > 0 ? "var(--warning)" : undefined }}>
             {stats.warnStale}
           </div>
@@ -864,7 +921,10 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
           title="点击筛选地址或分支异常的项目"
           onClick={() => setGitHealthFilter((v) => (v === "error" ? "" : "error"))}
         >
-          <div className="tile-label">地址 / 分支异常</div>
+          <div className="tile-label">
+            <span>地址 / 分支异常</span>
+            <span className="kpi-badge-filter">{gitHealthFilter === "error" ? "已筛选" : "可筛选"}</span>
+          </div>
           <div className="tile-value" style={{ color: stats.gitErrorCount > 0 ? "var(--critical)" : undefined }}>
             {stats.gitErrorCount}
           </div>
@@ -872,119 +932,114 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
         </div>
       </div>
 
-      {/* 主表卡片 */}
+      {/* 主表卡片（样式与质量看板清册对齐） */}
       <div className="card">
         <div className="card-title" style={{ flexWrap: "wrap" }}>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <FolderGit2 size={15} /> {isAdmin ? "扫描项目管理与代码活跃度" : "我的项目代码量与活跃度"} ({filtered.length}/{projects.length})
+            <FolderGit2 size={15} /> {isAdmin ? "项目清册与代码活跃度" : "我的项目清册与代码活跃度"} ({filtered.length}/{projects.length})
           </span>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
             {isAdmin && (
               <>
-                <button type="button" className="btn btn-primary" onClick={openCreate}>
-                  <Plus size={14} /> 新增项目
+                <button type="button" className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 12 }} onClick={openCreate}>
+                  <Plus size={13} /> 新增项目
                 </button>
                 <button
                   type="button"
                   className="btn"
+                  style={{ padding: "4px 10px", fontSize: 12 }}
                   disabled={probingAll || busy}
                   title="并发校验所有在研 Git/SVN 项目的仓库连通性与分支是否存在"
                   onClick={() => void handleProbeAllGit()}
                 >
-                  <ShieldAlert size={14} /> {probingAll ? "批量校验中…" : "批量校验仓库"}
+                  <ShieldAlert size={13} /> {probingAll ? "批量校验中…" : "批量校验仓库"}
                 </button>
-                <div className="toolbar-dropdown-wrap" ref={moreMenuRef}>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setMoreMenuOpen((v) => !v)}
-                    aria-expanded={moreMenuOpen}
-                  >
-                    <MoreHorizontal size={14} /> 更多工具 <ChevronDown size={13} />
-                  </button>
-                  {moreMenuOpen && (
-                    <div className="toolbar-dropdown-menu">
-                      <button
-                        type="button"
-                        className="toolbar-dropdown-item"
-                        disabled={busy}
-                        onClick={() => void handleRefreshMetrics()}
-                      >
-                        <RefreshCw size={13} /> 刷新代码量与提交时间
-                      </button>
-                      <button
-                        type="button"
-                        className="toolbar-dropdown-item"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          setShowThresholdModal(true);
-                        }}
-                      >
-                        <Sliders size={13} /> 预警阈值 ({thresholds.warn_days}/{thresholds.critical_days}天)
-                      </button>
-                      <div className="toolbar-dropdown-divider" />
-                      <button
-                        type="button"
-                        className="toolbar-dropdown-item"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          setShowImport(true);
-                        }}
-                      >
-                        <Upload size={13} /> 导入 CSV 清册
-                      </button>
-                      {hasActiveFilters ? (
-                        <>
-                          <button
-                            type="button"
-                            className="toolbar-dropdown-item"
-                            disabled={filtered.length === 0}
-                            onClick={() => {
-                              setMoreMenuOpen(false);
-                              const tagParts = [
-                                gitHealthFilter === "error" ? "地址分支异常" : gitHealthFilter,
-                                staleFilter,
-                                deptFilter,
-                                ownerFilter,
-                                statusFilter,
-                              ].filter(Boolean);
-                              handleExportCsv(filtered, tagParts.join("_") || "当前筛选");
-                            }}
-                          >
-                            <Download size={13} /> 导出当前筛选 CSV ({filtered.length}条)
-                          </button>
-                          <button
-                            type="button"
-                            className="toolbar-dropdown-item"
-                            disabled={projects.length === 0}
-                            onClick={() => {
-                              setMoreMenuOpen(false);
-                              handleExportCsv(projects, "全量清册");
-                            }}
-                          >
-                            <Download size={13} /> 导出全量清册 CSV ({projects.length}条)
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="toolbar-dropdown-item"
-                          disabled={projects.length === 0}
-                          onClick={() => {
-                            setMoreMenuOpen(false);
-                            handleExportCsv(projects, "全量清册");
-                          }}
-                        >
-                          <Download size={13} /> 导出 CSV 清册 ({projects.length}条)
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
               </>
             )}
-            <button type="button" className="btn" disabled={loading} onClick={() => void loadData()}>
-              <RefreshCw size={14} /> 刷新
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              disabled={filtered.length === 0}
+              title={hasActiveFilters ? "按当前筛选条件导出 CSV（含仓库异常与周修改量）" : "导出全量清册 CSV（含仓库异常与周修改量）"}
+              onClick={() => {
+                if (hasActiveFilters) {
+                  const tagParts = [
+                    gitHealthFilter === "error" ? "地址分支异常" : gitHealthFilter,
+                    staleFilter,
+                    deptFilter,
+                    ownerFilter,
+                    statusFilter,
+                  ].filter(Boolean);
+                  handleExportCsv(filtered, tagParts.join("_") || "当前筛选");
+                } else {
+                  handleExportCsv(projects, "全量清册");
+                }
+              }}
+            >
+              <Download size={13} /> {hasActiveFilters ? `导出筛选 CSV (${filtered.length})` : "导出 CSV"}
+            </button>
+            {isAdmin && (
+              <div className="toolbar-dropdown-wrap" ref={moreMenuRef}>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => setMoreMenuOpen((v) => !v)}
+                  aria-expanded={moreMenuOpen}
+                >
+                  <MoreHorizontal size={13} /> 更多工具 <ChevronDown size={12} />
+                </button>
+                {moreMenuOpen && (
+                  <div className="toolbar-dropdown-menu">
+                    <button
+                      type="button"
+                      className="toolbar-dropdown-item"
+                      disabled={busy}
+                      onClick={() => void handleRefreshMetrics()}
+                    >
+                      <RefreshCw size={13} /> 刷新代码量与周修改量
+                    </button>
+                    <button
+                      type="button"
+                      className="toolbar-dropdown-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setShowThresholdModal(true);
+                      }}
+                    >
+                      <Sliders size={13} /> 预警阈值 ({thresholds.warn_days}/{thresholds.critical_days}天)
+                    </button>
+                    <div className="toolbar-dropdown-divider" />
+                    <button
+                      type="button"
+                      className="toolbar-dropdown-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setShowImport(true);
+                      }}
+                    >
+                      <Upload size={13} /> 导入 CSV 清册
+                    </button>
+                    {hasActiveFilters && (
+                      <button
+                        type="button"
+                        className="toolbar-dropdown-item"
+                        disabled={projects.length === 0}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          handleExportCsv(projects, "全量清册");
+                        }}
+                      >
+                        <Download size={13} /> 导出全量清册 CSV ({projects.length}条)
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+            <button type="button" className="btn" style={{ padding: "4px 10px", fontSize: 12 }} disabled={loading} onClick={() => void loadData()}>
+              <RefreshCw size={13} /> 刷新
             </button>
           </div>
         </div>
@@ -1143,7 +1198,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
         )}
 
         <div className="table-wrap">
-          <table className="projects-table">
+          <table>
             <thead>
               <tr>
                 {isAdmin && (
@@ -1159,23 +1214,23 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                     />
                   </th>
                 )}
-                <th>
-                  <button type="button" className="sortable-th" onClick={() => toggleSort("name")}>
-                    项目 {renderSortIcon("name")}
-                  </button>
+                <th className="sortable" onClick={() => toggleSort("name")}>
+                  项目{sortArrow("name")}
                 </th>
-                <th>部门 / 负责人</th>
+                <th className="sortable" onClick={() => toggleSort("department")}>
+                  部门{sortArrow("department")}
+                </th>
+                <th>负责人</th>
                 <th>仓库地址与分支</th>
                 <th>状态</th>
-                <th className="num">
-                  <button type="button" className="sortable-th" onClick={() => toggleSort("loc")}>
-                    代码量 (LOC) {renderSortIcon("loc")}
-                  </button>
+                <th className="num sortable" onClick={() => toggleSort("loc")}>
+                  代码量{sortArrow("loc")}
                 </th>
-                <th>
-                  <button type="button" className="sortable-th" onClick={() => toggleSort("stale")}>
-                    最后代码提交 / 活跃度 {renderSortIcon("stale")}
-                  </button>
+                <th className="num sortable" onClick={() => toggleSort("weekly_churn")} title="近 7 天非合并提交的代码新增 + 删除行数（已过滤依赖锁与构建产物）">
+                  周修改量 (7天){sortArrow("weekly_churn")}
+                </th>
+                <th className="sortable" onClick={() => toggleSort("stale")}>
+                  最后代码提交{sortArrow("stale")}
                 </th>
                 <th className="sticky-action-col">操作</th>
               </tr>
@@ -1196,27 +1251,41 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                         />
                       </td>
                     )}
-                    <td style={{ whiteSpace: "normal", minWidth: 175, maxWidth: 235, wordBreak: "break-word" }}>
-                      <div style={{ fontWeight: 600, lineHeight: 1.35 }}>{p.project_name}</div>
-                      <div className="muted" style={{ fontSize: 11.5, marginTop: 2, wordBreak: "break-all" }}>
-                        <code>{p.project_id}</code>
+                    <td style={{ minWidth: 180, maxWidth: 260 }}>
+                      <div
+                        style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                        title={p.project_name}
+                      >
+                        {p.project_name}
+                      </div>
+                      <div
+                        className="muted"
+                        style={{ fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                        title={p.project_id}
+                      >
+                        {p.project_id}
                       </div>
                     </td>
-                    <td style={{ whiteSpace: "normal", minWidth: 90, maxWidth: 128 }}>
-                      <div>{p.department || "—"}</div>
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        {p.owner || "未指定"}
+                    <td>{p.department || "—"}</td>
+                    <td>{p.owner || "—"}</td>
+                    <td style={{ minWidth: 195, maxWidth: 260 }}>
+                      <div
+                        style={{
+                          fontSize: 12,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={p.git_url || ""}
+                      >
+                        {p.git_url || "—"}
                       </div>
-                    </td>
-                    <td style={{ whiteSpace: "normal", minWidth: 185, maxWidth: 255 }}>
-                      <div style={{ fontSize: 12, wordBreak: "break-all", lineHeight: 1.35 }}>{p.git_url || "—"}</div>
                       <div
                         style={{
                           fontSize: 11.5,
-                          marginTop: 3,
+                          marginTop: 2,
                           display: "flex",
                           alignItems: "center",
-                          flexWrap: "wrap",
                           gap: 6,
                         }}
                       >
@@ -1238,32 +1307,25 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                         </span>
                         {p.git_health === "error" && (
                           <span
-                            className="chip"
-                            title={p.git_health_reason || "地址或分支异常"}
                             style={{
-                              borderColor: "var(--critical)",
                               color: "var(--critical)",
                               fontSize: 11,
-                              padding: "1px 6px",
+                              fontWeight: 600,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 3,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              maxWidth: 140,
                             }}
+                            title={p.git_health_reason || "地址或分支异常"}
                           >
-                            <AlertTriangle size={10} /> 地址/分支异常
+                            <AlertTriangle size={11} style={{ flexShrink: 0 }} />
+                            {p.git_health_reason ? p.git_health_reason : "地址/分支异常"}
                           </span>
                         )}
                       </div>
-                      {p.git_health === "error" && p.git_health_reason && (
-                        <div
-                          style={{
-                            fontSize: 11,
-                            color: "var(--critical)",
-                            marginTop: 2,
-                            lineHeight: 1.35,
-                            wordBreak: "break-word",
-                          }}
-                        >
-                          {p.git_health_reason.slice(0, 90)}
-                        </div>
-                      )}
                     </td>
                     <td>
                       <span className="chip">
@@ -1274,13 +1336,49 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                         {p.status}
                       </span>
                     </td>
-                    <td className="num">
+                    <td className="num" title={langs ? `主要语言：${langs}` : undefined}>
                       <div style={{ fontWeight: 600 }}>{formatLoc(p.loc_total)}</div>
                       {(p.file_count != null || langs) && (
                         <div className="muted" style={{ fontSize: 11 }}>
                           {p.file_count != null ? `${p.file_count} 文件` : ""}
                           {p.file_count != null && langs ? " · " : ""}
                           {langs}
+                        </div>
+                      )}
+                    </td>
+                    <td
+                      className="num"
+                      title={
+                        p.weekly_churn_lines != null
+                          ? `近 7 天共 ${p.weekly_commits ?? 0} 次提交：新增 ${p.weekly_added_lines ?? 0} 行 / 删除 ${p.weekly_deleted_lines ?? 0} 行`
+                          : "尚未采集（扫描或点击「更多工具 → 刷新代码量与周修改量」后生成）"
+                      }
+                    >
+                      {p.weekly_churn_lines != null ? (
+                        <div>
+                          <div style={{ fontWeight: 600, color: p.weekly_churn_lines > 0 ? undefined : "var(--text-2)" }}>
+                            {formatLoc(p.weekly_churn_lines)}
+                          </div>
+                          {p.weekly_churn_lines > 0 ? (
+                            <div style={{ fontSize: 11, display: "inline-flex", gap: 4, alignItems: "center" }}>
+                              <span style={{ color: "var(--good)" }}>+{(p.weekly_added_lines ?? 0).toLocaleString()}</span>
+                              <span style={{ color: "var(--critical)" }}>-{(p.weekly_deleted_lines ?? 0).toLocaleString()}</span>
+                              {p.weekly_commits != null && (
+                                <span className="muted">· {p.weekly_commits}次</span>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="muted" style={{ fontSize: 11 }}>
+                              近7天无提交
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div>
+                          <span className="muted">—</span>
+                          <div className="muted" style={{ fontSize: 11 }}>
+                            待采集
+                          </div>
                         </div>
                       )}
                     </td>
@@ -1294,24 +1392,22 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                       {p.last_commit_at ? (
                         <div>
                           <div>{p.last_commit_at.slice(0, 10)}</div>
-                          <div style={{ marginTop: 2 }}>
-                            {p.stale_level === "critical" ? (
-                              <span className="chip" style={{ borderColor: "var(--critical)", color: "var(--critical)" }}>
-                                <AlertTriangle size={11} /> 停滞 {p.inactive_days} 天
-                              </span>
-                            ) : p.stale_level === "warning" ? (
-                              <span className="chip" style={{ borderColor: "var(--warning)", color: "var(--warning)" }}>
-                                <AlertTriangle size={11} /> {p.inactive_days} 天未更新
-                              </span>
-                            ) : (
-                              <span className="muted" style={{ fontSize: 11.5 }}>
-                                活跃（{p.inactive_days ?? 0} 天前）
-                              </span>
-                            )}
-                          </div>
+                          {p.stale_level === "critical" ? (
+                            <span style={{ fontSize: 11, color: "var(--critical)", fontWeight: 600 }}>
+                              停滞 {p.inactive_days}天
+                            </span>
+                          ) : p.stale_level === "warning" ? (
+                            <span style={{ fontSize: 11, color: "var(--warning)", fontWeight: 600 }}>
+                              久未更新 {p.inactive_days}天
+                            </span>
+                          ) : (
+                            <span className="muted" style={{ fontSize: 11 }}>
+                              {p.inactive_days ?? 0}天前
+                            </span>
+                          )}
                         </div>
                       ) : (
-                        <span className="muted">待采集</span>
+                        <span className="muted">—</span>
                       )}
                     </td>
                     <td className="sticky-action-col">
@@ -1379,7 +1475,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
               })}
               {pagedProjects.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 8 : 7} className="muted" style={{ textAlign: "center", padding: 28 }}>
+                  <td colSpan={isAdmin ? 10 : 9} className="muted" style={{ textAlign: "center", padding: 28 }}>
                     没有符合条件的项目
                     {hasActiveFilters && (
                       <button

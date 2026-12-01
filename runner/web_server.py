@@ -826,7 +826,7 @@ def _set_pause_state(output_dir: Path, paused: bool, actor: dict | None = None, 
 
 
 def _merge_project_code_metrics(meta: dict, st: dict, thresholds: dict[str, int]) -> dict:
-    """合并 SQLite 项目元数据与 state/<pid>.json 的代码量与最后提交时间，计算长期未维护预警。"""
+    """合并 SQLite 项目元数据与 state/<pid>.json 的代码量、近 7 天修改量与最后提交时间，计算长期未维护预警。"""
     cs = st.get("code_stats") if isinstance(st.get("code_stats"), dict) else {}
     loc_total = cs.get("loc_total") if cs.get("loc_total") is not None else meta.get("loc_total")
     file_count = cs.get("file_count") if cs.get("file_count") is not None else meta.get("file_count")
@@ -834,6 +834,15 @@ def _merge_project_code_metrics(meta: dict, st: dict, thresholds: dict[str, int]
     last_commit_at = cs.get("last_commit_at") or meta.get("last_commit_at") or None
     last_commit_author = cs.get("last_commit_author") or meta.get("last_commit_author") or ""
     last_commit_subject = cs.get("last_commit_subject") or meta.get("last_commit_subject") or ""
+    # 周修改量在扫描落盘与手动刷新指标时均会更新，取时间较新的一侧
+    use_meta_weekly = (
+        meta.get("weekly_churn_lines") is not None
+        and (
+            cs.get("weekly_churn_lines") is None
+            or str(meta.get("metrics_updated_at") or "")[:10] >= str(st.get("last_scan_date") or "")
+        )
+    )
+    weekly_src = meta if use_meta_weekly else (cs if cs.get("weekly_churn_lines") is not None else meta)
     inactive_days, stale_level = platform_db.compute_stale_info(
         last_commit_at,
         warn_days=thresholds.get("warn_days", 90),
@@ -846,6 +855,10 @@ def _merge_project_code_metrics(meta: dict, st: dict, thresholds: dict[str, int]
         "last_commit_at": last_commit_at,
         "last_commit_author": last_commit_author,
         "last_commit_subject": last_commit_subject,
+        "weekly_churn_lines": weekly_src.get("weekly_churn_lines"),
+        "weekly_added_lines": weekly_src.get("weekly_added_lines"),
+        "weekly_deleted_lines": weekly_src.get("weekly_deleted_lines"),
+        "weekly_commits": weekly_src.get("weekly_commits"),
         "inactive_days": inactive_days,
         "stale_level": stale_level,
     }
@@ -992,7 +1005,11 @@ def _refresh_projects_metrics(output_dir: Path, settings_path: Path | None,
             continue
         cloc_cand = workdir / pid / "context" / "prescan" / "cloc.json"
         metrics = platform_db.collect_repo_metrics(repo_dir, cloc_cand if cloc_cand.is_file() else None)
-        if metrics.get("loc_total") is not None or metrics.get("last_commit_at"):
+        if (
+            metrics.get("loc_total") is not None
+            or metrics.get("last_commit_at")
+            or metrics.get("weekly_churn_lines") is not None
+        ):
             db.update_project_metrics(
                 pid,
                 loc_total=metrics.get("loc_total"),
@@ -1001,6 +1018,10 @@ def _refresh_projects_metrics(output_dir: Path, settings_path: Path | None,
                 last_commit_at=metrics.get("last_commit_at"),
                 last_commit_author=metrics.get("last_commit_author") or "",
                 last_commit_subject=metrics.get("last_commit_subject") or "",
+                weekly_churn_lines=metrics.get("weekly_churn_lines"),
+                weekly_added_lines=metrics.get("weekly_added_lines"),
+                weekly_deleted_lines=metrics.get("weekly_deleted_lines"),
+                weekly_commits=metrics.get("weekly_commits"),
             )
             updated += 1
     return {"scanned": scanned, "updated": updated, "missing_repo": missing_repo}
@@ -2832,7 +2853,11 @@ class AuditHandler(BaseHTTPRequestHandler):
                         continue
                 export_rows.append(item)
 
-            extra_cols = ("仓库状态", "仓库/分支异常原因", "最近校验时间", "代码量(LOC)", "最后提交时间", "维护活跃度")
+            extra_cols = (
+                "仓库状态", "仓库/分支异常原因", "最近校验时间",
+                "代码量(LOC)", "周代码修改量", "周新增行", "周删除行", "周提交次数",
+                "最后提交时间", "维护活跃度",
+            )
             fieldnames = list(platform_db.PROJECT_CSV_FIELDS) + list(extra_cols)
             buf = _io.StringIO()
             writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
@@ -2848,6 +2873,10 @@ class AuditHandler(BaseHTTPRequestHandler):
                 row_out["仓库/分支异常原因"] = it.get("git_health_reason") or ""
                 row_out["最近校验时间"] = (str(it.get("git_checked_at") or "")[:19].replace("T", " "))
                 row_out["代码量(LOC)"] = "" if it.get("loc_total") is None else str(it.get("loc_total"))
+                row_out["周代码修改量"] = "" if it.get("weekly_churn_lines") is None else str(it.get("weekly_churn_lines"))
+                row_out["周新增行"] = "" if it.get("weekly_added_lines") is None else str(it.get("weekly_added_lines"))
+                row_out["周删除行"] = "" if it.get("weekly_deleted_lines") is None else str(it.get("weekly_deleted_lines"))
+                row_out["周提交次数"] = "" if it.get("weekly_commits") is None else str(it.get("weekly_commits"))
                 row_out["最后提交时间"] = str(it.get("last_commit_at") or "")[:10]
                 row_out["维护活跃度"] = stale_txt
                 writer.writerow(row_out)

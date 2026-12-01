@@ -109,6 +109,10 @@ export interface ProjectRow {
   last_commit_at?: string | null;
   last_commit_author?: string;
   last_commit_subject?: string;
+  weekly_churn_lines?: number | null;
+  weekly_added_lines?: number | null;
+  weekly_deleted_lines?: number | null;
+  weekly_commits?: number | null;
   inactive_days?: number | null;
   stale_level?: "active" | "warning" | "critical" | "unknown";
   dim_scores?: Record<string, number | null>;
@@ -263,6 +267,10 @@ export interface CatalogProject {
   last_commit_at?: string | null;
   last_commit_author?: string;
   last_commit_subject?: string;
+  weekly_churn_lines?: number | null;
+  weekly_added_lines?: number | null;
+  weekly_deleted_lines?: number | null;
+  weekly_commits?: number | null;
   inactive_days?: number | null;
   stale_level?: "active" | "warning" | "critical" | "unknown";
   git_health?: "ok" | "error" | "unknown";

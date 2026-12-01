@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -629,6 +631,48 @@ class OpsTriageStorageTests(unittest.TestCase):
         rs = run_det["projects"][0]["report_scores"]
         self.assertIsNone(rs["total"])
         self.assertEqual(rs["security_score"], 6.5)
+
+    def test_weekly_code_churn_collection_api_and_csv_export(self) -> None:
+        """验证本地 Git 近 7 天代码修改量采集（跳过历史提交与锁文件）、/api/projects 返回及 CSV 导出。"""
+        repo = self.workdir / "proj-a" / "repo"
+        # 在临时目录初始化真实 Git 仓库：1 条 20 天前提交 + 1 条今天的提交（含锁文件噪音）
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=repo, check=True)
+
+        old_date = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)).isoformat(timespec="seconds")
+        old_env = {**os.environ, "GIT_AUTHOR_DATE": old_date, "GIT_COMMITTER_DATE": old_date}
+        (repo / "app.py").write_text("line1\nline2\nline3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial old commit"], cwd=repo, env=old_env, check=True)
+
+        # 近 7 天内的提交：app.py 删 1 行增 3 行（修改量 4），package-lock.json 增 50 行（应被过滤）
+        (repo / "app.py").write_text("line1\nline2_mod\nline3\nline4\nline5\n", encoding="utf-8")
+        (repo / "package-lock.json").write_text("\n".join(f"lock-{i}" for i in range(50)) + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py", "package-lock.json"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "recent feature update"], cwd=repo, check=True)
+
+        sa = _Client(self.base_url)
+        self.assertEqual(sa.request("POST", "/api/auth/login", {"username": "admin", "password": "SuperPassword123"})[0], 200)
+
+        code, ref = sa.request("POST", "/api/projects/refresh-metrics", {"project_ids": ["proj-a"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(ref["updated"], 1)
+
+        code, pres = sa.request("GET", "/api/projects")
+        self.assertEqual(code, 200)
+        proj_a = next(p for p in pres["projects"] if p["project_id"] == "proj-a")
+        self.assertEqual(proj_a["weekly_commits"], 1)
+        self.assertEqual(proj_a["weekly_added_lines"], 3)
+        self.assertEqual(proj_a["weekly_deleted_lines"], 1)
+        self.assertEqual(proj_a["weekly_churn_lines"], 4)
+
+        code, raw_csv = sa.request_raw("GET", "/api/projects/export?q=proj-a")
+        self.assertEqual(code, 200)
+        csv_text = raw_csv.decode("utf-8-sig")
+        for col in ("周代码修改量", "周新增行", "周删除行", "周提交次数"):
+            self.assertIn(col, csv_text)
+        self.assertIn(",4,3,1,1,", csv_text)
 
 
 if __name__ == "__main__":

@@ -550,13 +550,17 @@ class PlatformDB:
                 CREATE INDEX IF NOT EXISTS idx_issue_triages_project ON issue_triages(project_id, status);
                 """
             )
-            # 兼容已有数据库：为 projects 表补齐 VCS 类型与 Git/SVN 连通性巡检字段
+            # 兼容已有数据库：为 projects 表补齐 VCS 类型、连通性巡检及近 7 天代码修改量字段
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
             for col_name, col_def in (
                 ("vcs_type", "TEXT NOT NULL DEFAULT 'git'"),
                 ("git_check_ok", "INTEGER"),
                 ("git_check_error", "TEXT NOT NULL DEFAULT ''"),
                 ("git_checked_at", "TEXT"),
+                ("weekly_churn_lines", "INTEGER"),
+                ("weekly_added_lines", "INTEGER"),
+                ("weekly_deleted_lines", "INTEGER"),
+                ("weekly_commits", "INTEGER"),
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE projects ADD COLUMN {col_name} {col_def}")
@@ -926,6 +930,10 @@ class PlatformDB:
             "last_commit_at": row["last_commit_at"],
             "last_commit_author": row["last_commit_author"] or "",
             "last_commit_subject": row["last_commit_subject"] or "",
+            "weekly_churn_lines": row["weekly_churn_lines"] if "weekly_churn_lines" in keys else None,
+            "weekly_added_lines": row["weekly_added_lines"] if "weekly_added_lines" in keys else None,
+            "weekly_deleted_lines": row["weekly_deleted_lines"] if "weekly_deleted_lines" in keys else None,
+            "weekly_commits": row["weekly_commits"] if "weekly_commits" in keys else None,
             "metrics_updated_at": row["metrics_updated_at"],
             "git_check_ok": None if row["git_check_ok"] is None else bool(row["git_check_ok"]),
             "git_check_error": row["git_check_error"] or "",
@@ -1422,7 +1430,11 @@ class PlatformDB:
     def update_project_metrics(self, project_id: str, *, loc_total: int | None,
                                file_count: int | None, languages: dict[str, int] | None,
                                last_commit_at: str | None, last_commit_author: str = "",
-                               last_commit_subject: str = "") -> None:
+                               last_commit_subject: str = "",
+                               weekly_churn_lines: int | None = None,
+                               weekly_added_lines: int | None = None,
+                               weekly_deleted_lines: int | None = None,
+                               weekly_commits: int | None = None) -> None:
         now = _now_iso()
         lang_json = json.dumps(languages or {}, ensure_ascii=False)
         with self._lock, self._connect() as conn:
@@ -1435,12 +1447,17 @@ class PlatformDB:
                     last_commit_at = COALESCE(?, last_commit_at),
                     last_commit_author = CASE WHEN ? != '' THEN ? ELSE last_commit_author END,
                     last_commit_subject = CASE WHEN ? != '' THEN ? ELSE last_commit_subject END,
+                    weekly_churn_lines = COALESCE(?, weekly_churn_lines),
+                    weekly_added_lines = COALESCE(?, weekly_added_lines),
+                    weekly_deleted_lines = COALESCE(?, weekly_deleted_lines),
+                    weekly_commits = COALESCE(?, weekly_commits),
                     metrics_updated_at = ?
                 WHERE project_id = ?
                 """,
                 (
                     loc_total, file_count, lang_json, lang_json, last_commit_at,
                     last_commit_author, last_commit_author, last_commit_subject, last_commit_subject,
+                    weekly_churn_lines, weekly_added_lines, weekly_deleted_lines, weekly_commits,
                     now, project_id,
                 ),
             )
@@ -2044,8 +2061,74 @@ def probe_git_remote(git_url: str, branch: str = "", timeout_sec: int = 15,
     }
 
 
+_CHURN_SKIP_FILENAMES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+    "cargo.lock", "go.sum", "composer.lock", "gemfile.lock", "uv.lock",
+    "podfile.lock", "bun.lockb",
+}
+_CHURN_SKIP_SUFFIXES = (".min.js", ".min.css", ".map", ".pb.go", ".lock")
+
+
+def _is_noisy_churn_path(rel_path: str) -> bool:
+    p = (rel_path or "").strip()
+    if not p:
+        return True
+    # 处理 git numstat 重命名路径，如 "a/{old => new}/foo.ts" 或 "old => new"
+    if " => " in p:
+        p = p.split(" => ")[-1].replace("}", "").replace("{", "")
+    parts = Path(p).parts
+    if any(pt in _SKIP_DIR_PARTS for pt in parts):
+        return True
+    lower_name = Path(p).name.lower()
+    if lower_name in _CHURN_SKIP_FILENAMES:
+        return True
+    return any(lower_name.endswith(suf) for suf in _CHURN_SKIP_SUFFIXES)
+
+
+def _collect_git_weekly_churn(repo_dir: Path, days: int = 7) -> dict:
+    """统计本地 Git 仓库近 N 天（默认 7 天滚动窗口）的代码修改量（跳过合并提交、二进制与锁/产物文件）。"""
+    try:
+        proc = subprocess.run(
+            ["git", "log", f"--since={int(days)} days ago", "--no-merges", "--numstat", "--format=format:__COMMIT__"],
+            cwd=str(repo_dir), capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    added = 0
+    deleted = 0
+    commits = 0
+    for raw in proc.stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line == "__COMMIT__":
+            commits += 1
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        a_str, d_str, path_str = parts[0], parts[1], parts[2]
+        if a_str == "-" or d_str == "-":
+            continue
+        if _is_noisy_churn_path(path_str):
+            continue
+        try:
+            added += int(a_str)
+            deleted += int(d_str)
+        except ValueError:
+            continue
+    return {
+        "weekly_churn_lines": added + deleted,
+        "weekly_added_lines": added,
+        "weekly_deleted_lines": deleted,
+        "weekly_commits": commits,
+    }
+
+
 def collect_repo_metrics(repo_dir: Path, cloc_json_path: Path | None = None) -> dict:
-    """零依赖快速采集本地 Git / SVN 仓库的代码行数、语言分布与最后提交时间。"""
+    """零依赖快速采集本地 Git / SVN 仓库的代码行数、语言分布、最后提交时间与近 7 天代码修改量。"""
     out: dict = {
         "loc_total": None,
         "file_count": None,
@@ -2053,12 +2136,16 @@ def collect_repo_metrics(repo_dir: Path, cloc_json_path: Path | None = None) -> 
         "last_commit_at": None,
         "last_commit_author": "",
         "last_commit_subject": "",
+        "weekly_churn_lines": None,
+        "weekly_added_lines": None,
+        "weekly_deleted_lines": None,
+        "weekly_commits": None,
     }
     if not repo_dir.is_dir():
         return out
 
     is_svn = vcs.is_svn_working_copy(repo_dir)
-    # 1. 最后代码提交时间 / 作者 / 主题
+    # 1. 最后代码提交时间 / 作者 / 主题 + 近 7 天修改量
     if is_svn:
         svn_info = vcs.svn_working_copy_info(repo_dir)
         out["last_commit_at"] = svn_info.get("last_commit_at")
@@ -2079,6 +2166,9 @@ def collect_repo_metrics(repo_dir: Path, cloc_json_path: Path | None = None) -> 
                     out["last_commit_subject"] = parts[2].strip()[:140]
         except (OSError, subprocess.TimeoutExpired):
             pass
+        churn = _collect_git_weekly_churn(repo_dir, days=7)
+        if churn:
+            out.update(churn)
 
     # 2. 代码行数与语言分布：优先读 cloc.json，否则快速遍历受控文件
     if cloc_json_path and cloc_json_path.is_file():
