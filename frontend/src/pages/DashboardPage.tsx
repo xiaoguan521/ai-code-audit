@@ -7,6 +7,14 @@ function csvCell(v: string | number | null | undefined): string {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+function splitOwners(raw?: string): string[] {
+  const parts = (raw || "")
+    .split(/[、,，/;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : ["未指定"];
+}
+
 interface Props {
   data: OverviewResponse | null;
   loading: boolean;
@@ -26,6 +34,7 @@ const fmtPct = (v: number | null | undefined) => (v == null ? "—" : `${Math.ro
 
 export function DashboardPage({ data, loading, onOpenReport }: Props) {
   const [dept, setDept] = useState("");
+  const [owner, setOwner] = useState("");
   const [grade, setGrade] = useState("");
   const [p0Only, setP0Only] = useState(false);
   const [p1Only, setP1Only] = useState(false);
@@ -33,11 +42,18 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<keyof ProjectRow>("total");
   const [sortAsc, setSortAsc] = useState(true);
-  const [viewMode, setViewMode] = useState<"projects" | "departments">("projects");
+  const [viewMode, setViewMode] = useState<"projects" | "departments" | "owners">("projects");
   const [tip, setTip] = useState<{ x: number; y: number; html: string } | null>(null);
 
   const rows = data?.rows ?? [];
   const depts = useMemo(() => [...new Set(rows.map((r) => r.department).filter(Boolean))], [rows]);
+  const owners = useMemo(() => {
+    const s = new Set<string>();
+    for (const r of rows) {
+      for (const o of splitOwners(r.owner)) s.add(o);
+    }
+    return [...s].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+  }, [rows]);
   const grades = useMemo(() => [...new Set(rows.map((r) => r.grade).filter(Boolean))], [rows]);
 
   const filtered = useMemo(() => {
@@ -46,6 +62,7 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
       .filter(
         (r) =>
           (!dept || r.department === dept) &&
+          (!owner || splitOwners(r.owner).includes(owner)) &&
           (!grade || r.grade === grade) &&
           (!p0Only || (r.P0 || 0) > 0) &&
           (!p1Only || (r.P1 || 0) > 0) &&
@@ -60,7 +77,7 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
         if (bv == null) return -1;
         return (av > bv ? 1 : av < bv ? -1 : 0) * (sortAsc ? 1 : -1);
       });
-  }, [rows, dept, grade, p0Only, p1Only, staleOnly, search, sortKey, sortAsc]);
+  }, [rows, dept, owner, grade, p0Only, p1Only, staleOnly, search, sortKey, sortAsc]);
 
   const kpis = useMemo(() => {
     const scored = filtered.filter((r) => r.total != null);
@@ -118,29 +135,113 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
       });
   }, [rows]);
 
+  const ownerSummary = useMemo(() => {
+    const map = new Map<string, ProjectRow[]>();
+    for (const r of rows) {
+      for (const key of splitOwners(r.owner)) {
+        const list = map.get(key);
+        if (list) list.push(r);
+        else map.set(key, [r]);
+      }
+    }
+    return [...map.entries()]
+      .map(([ownerName, list]) => {
+        const totals = list.map((x) => x.total).filter((v): v is number => v != null);
+        const secs = list.map((x) => x.security).filter((v): v is number => v != null);
+        const deptNames = [...new Set(list.map((x) => (x.department || "").trim()).filter(Boolean))].sort((a, b) =>
+          a.localeCompare(b, "zh-Hans-CN")
+        );
+        return {
+          owner: ownerName,
+          departments: deptNames.join("、") || "未分组",
+          count: list.length,
+          scored: totals.length,
+          avgTotal: totals.length ? totals.reduce((a, b) => a + b, 0) / totals.length : null,
+          avgSec: secs.length ? secs.reduce((a, b) => a + b, 0) / secs.length : null,
+          p0: list.reduce((a, x) => a + (x.P0 || 0), 0),
+          p1: list.reduce((a, x) => a + (x.P1 || 0), 0),
+          failed: list.filter((x) => x.status === "error").length,
+        };
+      })
+      .sort((a, b) => {
+        if (a.avgTotal == null && b.avgTotal == null) return b.count - a.count;
+        if (a.avgTotal == null) return 1;
+        if (b.avgTotal == null) return -1;
+        return a.avgTotal - b.avgTotal;
+      });
+  }, [rows]);
+
   const handleExportCsv = () => {
-    const header = [
-      "项目ID", "项目名称", "部门", "负责人", "总评分", "较上次", "档位",
-      "安全评分", "覆盖率", "P0", "P1", "P2", "P3", "代码行数(LOC)", "最后提交时间", "未维护天数", "最近扫描日期", "提交",
-    ];
-    const lines = [
-      header.join(","),
-      ...filtered.map((r) =>
-        [
-          r.project_id, r.project_name, r.department, r.owner,
-          r.total ?? "", r.delta_total ?? "", r.grade,
-          r.security ?? "", r.coverage != null ? `${Math.round(r.coverage * 100)}%` : "",
-          r.P0, r.P1, r.P2, r.P3,
-          r.loc_total ?? "", r.last_commit_at ? r.last_commit_at.slice(0, 10) : "", r.inactive_days ?? "",
-          r.date || "", r.commit || "",
-        ].map(csvCell).join(",")
-      ),
-    ];
+    const dateTag = data?.latest_run?.date || "latest";
+    let lines: string[] = [];
+    let filename = `audit_dashboard_${dateTag}.csv`;
+
+    if (viewMode === "departments") {
+      const header = ["部门", "项目数", "已评分", "平均总评分", "平均安全分", "P0", "P1", "最近失败"];
+      lines = [
+        header.join(","),
+        ...deptSummary.map((d) =>
+          [
+            d.department,
+            d.count,
+            d.scored,
+            d.avgTotal != null ? d.avgTotal.toFixed(1) : "",
+            d.avgSec != null ? d.avgSec.toFixed(1) : "",
+            d.p0,
+            d.p1,
+            d.failed,
+          ]
+            .map(csvCell)
+            .join(",")
+        ),
+      ];
+      filename = `audit_dashboard_departments_${dateTag}.csv`;
+    } else if (viewMode === "owners") {
+      const header = ["负责人", "所属部门", "项目数", "已评分", "平均总评分", "平均安全分", "P0", "P1", "最近失败"];
+      lines = [
+        header.join(","),
+        ...ownerSummary.map((o) =>
+          [
+            o.owner,
+            o.departments,
+            o.count,
+            o.scored,
+            o.avgTotal != null ? o.avgTotal.toFixed(1) : "",
+            o.avgSec != null ? o.avgSec.toFixed(1) : "",
+            o.p0,
+            o.p1,
+            o.failed,
+          ]
+            .map(csvCell)
+            .join(",")
+        ),
+      ];
+      filename = `audit_dashboard_owners_${dateTag}.csv`;
+    } else {
+      const header = [
+        "项目ID", "项目名称", "部门", "负责人", "总评分", "较上次", "档位",
+        "安全评分", "覆盖率", "P0", "P1", "P2", "P3", "代码行数(LOC)", "最后提交时间", "未维护天数", "最近扫描日期", "提交",
+      ];
+      lines = [
+        header.join(","),
+        ...filtered.map((r) =>
+          [
+            r.project_id, r.project_name, r.department, r.owner,
+            r.total ?? "", r.delta_total ?? "", r.grade,
+            r.security ?? "", r.coverage != null ? `${Math.round(r.coverage * 100)}%` : "",
+            r.P0, r.P1, r.P2, r.P3,
+            r.loc_total ?? "", r.last_commit_at ? r.last_commit_at.slice(0, 10) : "", r.inactive_days ?? "",
+            r.date || "", r.commit || "",
+          ].map(csvCell).join(",")
+        ),
+      ];
+    }
+
     const blob = new Blob(["\ufeff" + lines.join("\n")], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `audit_dashboard_${data?.latest_run?.date || "latest"}.csv`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -366,7 +467,9 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
           <span>
             {viewMode === "projects"
               ? "项目质量排行（点击行查看报告）"
-              : "部门质量汇总（点击行下钻该项目列表）"}
+              : viewMode === "departments"
+              ? "部门质量汇总（点击行下钻该项目列表）"
+              : "负责人质量汇总（点击行下钻该项目列表）"}
           </span>
           <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
             <button
@@ -384,10 +487,23 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
               按部门汇总 ({deptSummary.length})
             </button>
             <button
+              className={`btn ${viewMode === "owners" ? "btn-primary" : ""}`}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => setViewMode("owners")}
+            >
+              按负责人汇总 ({ownerSummary.length})
+            </button>
+            <button
               className="btn"
               style={{ padding: "4px 10px", fontSize: 12 }}
               onClick={handleExportCsv}
-              disabled={filtered.length === 0}
+              disabled={
+                viewMode === "projects"
+                  ? filtered.length === 0
+                  : viewMode === "departments"
+                  ? deptSummary.length === 0
+                  : ownerSummary.length === 0
+              }
             >
               <Download size={13} /> 导出 CSV
             </button>
@@ -416,6 +532,7 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
                     className="clickable"
                     onClick={() => {
                       setDept(d.department === "未分组" ? "" : d.department);
+                      setOwner("");
                       setViewMode("projects");
                     }}
                   >
@@ -444,6 +561,66 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
               </tbody>
             </table>
           </div>
+        ) : viewMode === "owners" ? (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>负责人</th>
+                  <th>所属部门</th>
+                  <th className="num">项目数</th>
+                  <th className="num">已评分</th>
+                  <th className="num">平均总评分</th>
+                  <th className="num">平均安全分</th>
+                  <th className="num">P0</th>
+                  <th className="num">P1</th>
+                  <th className="num">最近失败</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ownerSummary.map((o) => (
+                  <tr
+                    key={o.owner}
+                    className="clickable"
+                    onClick={() => {
+                      setOwner(o.owner);
+                      setDept("");
+                      setViewMode("projects");
+                    }}
+                  >
+                    <td>
+                      <b>{o.owner}</b>
+                    </td>
+                    <td className="muted" style={{ fontSize: 12.5 }}>{o.departments}</td>
+                    <td className="num">{o.count}</td>
+                    <td className="num">{o.scored}</td>
+                    <td className="num">
+                      <b>{fmt1(o.avgTotal)}</b>
+                    </td>
+                    <td className="num">
+                      <b>{fmt1(o.avgSec)}</b>
+                    </td>
+                    <td className="num" style={{ color: o.p0 > 0 ? "var(--critical)" : undefined }}>
+                      {o.p0}
+                    </td>
+                    <td className="num" style={{ color: o.p1 > 0 ? "var(--serious)" : undefined }}>
+                      {o.p1}
+                    </td>
+                    <td className="num" style={{ color: o.failed > 0 ? "var(--critical)" : undefined }}>
+                      {o.failed}
+                    </td>
+                  </tr>
+                ))}
+                {ownerSummary.length === 0 && (
+                  <tr>
+                    <td colSpan={9} className="muted" style={{ textAlign: "center", padding: 24 }}>
+                      暂无负责人汇总数据
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         ) : (
           <>
             <div className="filters">
@@ -452,6 +629,14 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
             {depts.map((d) => (
               <option key={d} value={d}>
                 {d}
+              </option>
+            ))}
+          </select>
+          <select value={owner} onChange={(e) => setOwner(e.target.value)}>
+            <option value="">全部负责人</option>
+            {owners.map((o) => (
+              <option key={o} value={o}>
+                {o}
               </option>
             ))}
           </select>
