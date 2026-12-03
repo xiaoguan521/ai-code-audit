@@ -15,9 +15,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures as cf
 import csv
 import datetime as dt
+import io
 try:
     import fcntl
 except ImportError:  # pragma: no cover
@@ -3091,10 +3093,10 @@ class AuditHandler(BaseHTTPRequestHandler):
             parts.append("Secure")
         return ("Set-Cookie", "; ".join(parts))
 
-    def _read_json_body(self) -> dict | None:
+    def _read_json_body(self, max_bytes: int = 1_048_576) -> dict | None:
         try:
             length = int(self.headers.get("Content-Length", "0") or "0")
-            if length > 1_048_576:
+            if length > max_bytes:
                 return None
             raw = self.rfile.read(length) if length > 0 else b"{}"
             payload = json.loads(raw.decode("utf-8"))
@@ -4144,6 +4146,74 @@ class AuditHandler(BaseHTTPRequestHandler):
             )
             db.record_audit(cur_user, "sync_ledger", target="audit_ledger", detail=sync_res, client_ip=client_ip)
             return self._send_json(200, sync_res)
+
+        if path == "/api/ledger/import":
+            payload = self._read_json_body(max_bytes=12_582_912)
+            if payload is None:
+                return self._send_json(400, {"error": "无效的导入请求或文件超过 10MB 限制"})
+            target_batch = str(payload.get("batch") or "").strip()
+            if not target_batch:
+                return self._send_json(400, {"error": "请先选择要批量修改的目标检查批次"})
+            filename = str(payload.get("filename") or "").strip()
+            content_b64 = str(payload.get("content_base64") or "").strip()
+            csv_text = payload.get("csv_text")
+            headers: list[str] = []
+            rows: list[list[str]] = []
+            try:
+                if content_b64:
+                    if "," in content_b64 and content_b64.startswith("data:"):
+                        content_b64 = content_b64.split(",", 1)[1]
+                    raw_bytes = base64.b64decode(content_b64)
+                    if filename.lower().endswith(".xlsx") or raw_bytes[:2] == b"PK":
+                        headers, rows = xlsx_export.parse_xlsx_bytes(raw_bytes)
+                    else:
+                        text_decoded = None
+                        for enc in ("utf-8-sig", "gb18030", "utf-8"):
+                            try:
+                                text_decoded = raw_bytes.decode(enc)
+                                break
+                            except UnicodeDecodeError:
+                                continue
+                        if text_decoded is None:
+                            raise ValueError("无法识别 CSV 文件编码，请使用 UTF-8 或 GBK/Excel 格式")
+                        parsed = list(csv.reader(io.StringIO(text_decoded)))
+                        if parsed:
+                            headers, rows = parsed[0], parsed[1:]
+                elif isinstance(csv_text, str) and csv_text.strip():
+                    parsed = list(csv.reader(io.StringIO(csv_text.lstrip("\ufeff"))))
+                    if parsed:
+                        headers, rows = parsed[0], parsed[1:]
+                else:
+                    return self._send_json(400, {"error": "请上传 .xlsx 或 .csv 台账文件"})
+            except ValueError as exc:
+                return self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                return self._send_json(400, {"error": f"解析导入文件失败：{exc}"})
+
+            if not headers or not rows:
+                return self._send_json(400, {"error": "导入文件为空或缺少有效数据行"})
+
+            effective_csv = _effective_projects_csv(self.cfg)
+            _sync_runs_to_ledger(self.cfg["output_dir"], self.cfg["checklist"], effective_csv, db, force=False)
+            post_allowed_pids = _allowed_pids_for_user(cur_user, effective_csv, db=db)
+            try:
+                res = db.bulk_import_ledger_batch(
+                    headers,
+                    rows,
+                    target_batch=target_batch,
+                    allowed_pids=post_allowed_pids,
+                    updated_by=cur_user.get("display_name") or cur_user.get("username", ""),
+                )
+            except ValueError as exc:
+                return self._send_json(400, {"error": str(exc)})
+            db.record_audit(
+                cur_user,
+                "import_ledger",
+                target=f"batch:{target_batch}",
+                detail={"filename": filename, "updated": res["updated"], "unchanged": res["unchanged"], "skipped": res["skipped"]},
+                client_ip=client_ip,
+            )
+            return self._send_json(200, res)
 
         if path.startswith("/api/ledger/"):
             segs = [urllib.parse.unquote(s) for s in path[len("/api/ledger/"):].split("/") if s]

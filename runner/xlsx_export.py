@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import io
+import re
+import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape
 
@@ -166,3 +168,87 @@ def build_xlsx_bytes(
         zf.writestr("xl/styles.xml", styles_xml)
         zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
     return buf.getvalue()
+
+
+_CELL_COL_RE = re.compile(r"^([A-Za-z]+)")
+
+
+def _col_index(col_ref: str) -> int:
+    """Excel 列字母转 0-based 索引（A -> 0, AA -> 26）。"""
+    m = _CELL_COL_RE.match(col_ref or "")
+    if not m:
+        return -1
+    idx = 0
+    for ch in m.group(1).upper():
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def parse_xlsx_bytes(data: bytes) -> tuple[list[str], list[list[str]]]:
+    """零依赖解析标准 .xlsx 首个工作表，返回 (headers, rows)（自动处理 sharedStrings、inlineStr 与空单元格偏移）。"""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as exc:
+        raise ValueError("不是有效的 .xlsx 文件（ZIP 结构损坏）") from exc
+
+    with zf:
+        names = set(zf.namelist())
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            sroot = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in sroot:
+                if si.tag.endswith("}si") or si.tag == "si":
+                    shared_strings.append(
+                        "".join(t.text or "" for t in si.iter() if t.tag.endswith("}t") or t.tag == "t")
+                    )
+
+        sheet_name = "xl/worksheets/sheet1.xml"
+        if sheet_name not in names:
+            cands = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+            if not cands:
+                raise ValueError("Excel 文件中未找到任何工作表")
+            sheet_name = cands[0]
+
+        root = ET.fromstring(zf.read(sheet_name))
+        all_rows: list[list[str]] = []
+        for row_el in root.iter():
+            if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                continue
+            row_vals: list[str] = []
+            for cell in row_el:
+                if not (cell.tag.endswith("}c") or cell.tag == "c"):
+                    continue
+                ref = cell.attrib.get("r", "")
+                c_idx = _col_index(ref)
+                if c_idx < 0:
+                    c_idx = len(row_vals)
+                while len(row_vals) <= c_idx:
+                    row_vals.append("")
+                ctype = cell.attrib.get("t", "")
+                v_el = next((ch for ch in cell if ch.tag.endswith("}v") or ch.tag == "v"), None)
+                is_el = next((ch for ch in cell if ch.tag.endswith("}is") or ch.tag == "is"), None)
+                val = ""
+                if ctype == "s" and v_el is not None and v_el.text is not None:
+                    try:
+                        val = shared_strings[int(v_el.text)]
+                    except (ValueError, IndexError):
+                        val = v_el.text
+                elif ctype == "inlineStr" or is_el is not None:
+                    src = is_el if is_el is not None else cell
+                    val = "".join(x.text or "" for x in src.iter() if x.tag.endswith("}t") or x.tag == "t")
+                elif v_el is not None and v_el.text is not None:
+                    val = v_el.text
+                row_vals[c_idx] = val.strip()
+            if any(v for v in row_vals):
+                all_rows.append(row_vals)
+
+    if not all_rows:
+        return [], []
+    headers = [h.strip() for h in all_rows[0]]
+    width = len(headers)
+    data_rows: list[list[str]] = []
+    for r in all_rows[1:]:
+        if len(r) < width:
+            r = r + [""] * (width - len(r))
+        data_rows.append(r[:width])
+    return headers, data_rows

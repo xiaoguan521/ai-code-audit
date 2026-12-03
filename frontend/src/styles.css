@@ -578,6 +578,54 @@ select:disabled {
   width: 100%;
   max-width: 100%;
   overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.table-wrap::-webkit-scrollbar,
+.dept-table-wrap::-webkit-scrollbar {
+  height: 7px;
+  width: 7px;
+}
+
+.table-wrap::-webkit-scrollbar-track,
+.dept-table-wrap::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.table-wrap::-webkit-scrollbar-thumb,
+.dept-table-wrap::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 999px;
+}
+
+.table-wrap.is-scrolling,
+.dept-table-wrap.is-scrolling {
+  scrollbar-color: rgba(100, 116, 139, 0.48) transparent;
+}
+
+.table-wrap.is-scrolling::-webkit-scrollbar-thumb,
+.table-wrap::-webkit-scrollbar-thumb:hover,
+.dept-table-wrap.is-scrolling::-webkit-scrollbar-thumb,
+.dept-table-wrap::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.48);
+}
+
+.table-wrap::-webkit-scrollbar-thumb:active,
+.dept-table-wrap::-webkit-scrollbar-thumb:active {
+  background: rgba(100, 116, 139, 0.72);
+}
+
+:root[data-theme="dark"] .table-wrap.is-scrolling,
+:root[data-theme="dark"] .dept-table-wrap.is-scrolling {
+  scrollbar-color: rgba(148, 163, 184, 0.45) transparent;
+}
+
+:root[data-theme="dark"] .table-wrap.is-scrolling::-webkit-scrollbar-thumb,
+:root[data-theme="dark"] .table-wrap::-webkit-scrollbar-thumb:hover,
+:root[data-theme="dark"] .dept-table-wrap.is-scrolling::-webkit-scrollbar-thumb,
+:root[data-theme="dark"] .dept-table-wrap::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
 }
 
 .projects-table th,
@@ -1048,6 +1096,8 @@ tbody tr.clickable:hover {
   overflow-x: auto;
   max-height: 360px;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
 }
 
 .dept-table-wrap table th,

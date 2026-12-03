@@ -593,15 +593,32 @@ class PlatformDB:
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE projects ADD COLUMN {col_name} {col_def}")
-            # 兼容已有数据库：为 audit_ledger 表补齐应用名、代码地址与分支字段
+            # 兼容已有数据库：为 audit_ledger 表补齐应用名、代码地址、分支与人工修改时限标记字段
             ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_ledger)").fetchall()}
+            added_manual_col = "planned_due_manual" not in ledger_cols
             for col_name, col_def in (
                 ("app_name", "TEXT NOT NULL DEFAULT ''"),
                 ("git_url", "TEXT NOT NULL DEFAULT ''"),
                 ("branch", "TEXT NOT NULL DEFAULT ''"),
+                ("planned_due_manual", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in ledger_cols:
                     conn.execute(f"ALTER TABLE audit_ledger ADD COLUMN {col_name} {col_def}")
+            if added_manual_col:
+                # 首次升级：对尚未人工修改过的历史台账行按各自批次日期重新纠正计划完成时间
+                rows_to_fix = conn.execute(
+                    "SELECT id, run_date, level, planned_due_date, updated_by FROM audit_ledger"
+                ).fetchall()
+                for r in rows_to_fix:
+                    if str(r["updated_by"] or "").strip():
+                        conn.execute("UPDATE audit_ledger SET planned_due_manual = 1 WHERE id = ?", (int(r["id"]),))
+                    else:
+                        expected_due = calc_planned_due_date(str(r["run_date"] or ""), str(r["level"] or "P3"))
+                        if str(r["planned_due_date"] or "") != expected_due:
+                            conn.execute(
+                                "UPDATE audit_ledger SET planned_due_date = ? WHERE id = ?",
+                                (expected_due, int(r["id"])),
+                            )
 
     @staticmethod
     def _public_user(row: sqlite3.Row | None) -> dict | None:
@@ -1976,7 +1993,7 @@ class PlatformDB:
                 if not pid or not fp:
                     continue
                 existing = conn.execute(
-                    "SELECT id FROM audit_ledger WHERE run_date = ? AND run_id = ? AND project_id = ? AND fingerprint = ?",
+                    "SELECT id, planned_due_manual, updated_by FROM audit_ledger WHERE run_date = ? AND run_id = ? AND project_id = ? AND fingerprint = ?",
                     (run_date, run_id, pid, fp),
                 ).fetchone()
                 pname = str(item.get("project_name") or pid)[:200]
@@ -1992,9 +2009,11 @@ class PlatformDB:
                 issue_id = str(item.get("issue_id") or "")[:32]
                 title = str(item.get("title") or "")[:300]
                 detail = str(item.get("detail") or title)[:2000]
+                default_due = calc_planned_due_date(run_date, level)
 
                 if existing is not None:
-                    # 仅刷新非人工元数据，绝不覆盖人工修改的整改字段
+                    # 仅刷新非人工元数据；若计划完成时间未被人工修改，确保与当前批次日期对齐
+                    is_manual_due = bool(existing["planned_due_manual"]) or bool(str(existing["updated_by"] or "").strip())
                     conn.execute(
                         """
                         UPDATE audit_ledger
@@ -2005,21 +2024,25 @@ class PlatformDB:
                             department = ?, owner = ?,
                             dimension = CASE WHEN ? != '' THEN ? ELSE dimension END,
                             item_name = CASE WHEN ? != '' THEN ? ELSE item_name END,
-                            detail = CASE WHEN detail = '' THEN ? ELSE detail END
+                            detail = CASE WHEN detail = '' THEN ? ELSE detail END,
+                            planned_due_date = CASE WHEN ? = 0 THEN ? ELSE planned_due_date END
                         WHERE id = ?
                         """,
                         (
                             pname, app_name, app_name, git_url, git_url, branch, branch,
-                            dept, owner, dim, dim, item_name, item_name, detail, int(existing["id"]),
+                            dept, owner, dim, dim, item_name, item_name, detail,
+                            1 if is_manual_due else 0, default_due,
+                            int(existing["id"]),
                         ),
                     )
                     updated += 1
                     continue
 
                 # 新条目：先查找同一项目同一指纹的历史台账记录以继承人工填报
+                # 计划完成时间默认按当前批次日期计算，仅当历史批次被人工修改过时才继承人工设定的计划时间
                 prev = conn.execute(
                     """
-                    SELECT need_fix, planned_due_date, is_fixed, actual_fix_date, remark
+                    SELECT need_fix, planned_due_date, planned_due_manual, is_fixed, actual_fix_date, remark
                     FROM audit_ledger
                     WHERE project_id = ? AND fingerprint = ?
                     ORDER BY run_date DESC, id DESC
@@ -2028,10 +2051,14 @@ class PlatformDB:
                     (pid, fp),
                 ).fetchone()
 
-                default_due = calc_planned_due_date(run_date, level)
+                planned_manual = 0
                 if prev is not None:
                     need_fix = str(prev["need_fix"] or "是")
-                    planned_due = str(prev["planned_due_date"] or "") or default_due
+                    if bool(prev["planned_due_manual"]) and str(prev["planned_due_date"] or "").strip():
+                        planned_due = str(prev["planned_due_date"])
+                        planned_manual = 1
+                    else:
+                        planned_due = default_due
                     is_fixed = str(prev["is_fixed"] or "否")
                     actual_fix = str(prev["actual_fix_date"] or "")
                     remark = str(prev["remark"] or "")
@@ -2065,15 +2092,15 @@ class PlatformDB:
                         batch_key, run_date, run_id, project_id, project_name, app_name, git_url, branch,
                         department, owner,
                         dimension, item_id, item_name, level, issue_id, title, detail, fingerprint,
-                        need_fix, planned_due_date, is_fixed, actual_fix_date, remark,
+                        need_fix, planned_due_date, planned_due_manual, is_fixed, actual_fix_date, remark,
                         updated_by, updated_at, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
                     """,
                     (
                         batch_key, run_date, run_id, pid, pname, app_name, git_url, branch,
                         dept, owner,
                         dim, item_id, item_name, level, issue_id, title, detail, fp,
-                        need_fix, planned_due, is_fixed, actual_fix, remark,
+                        need_fix, planned_due, planned_manual, is_fixed, actual_fix, remark,
                         now, now,
                     ),
                 )
@@ -2233,11 +2260,12 @@ class PlatformDB:
             sets.append("need_fix = ?")
             params.append(nv)
         if planned_due_date is not None:
-            pv = str(planned_due_date).strip()
-            if pv and not date_re.match(pv):
+            pv = normalize_ledger_date(planned_due_date)
+            if str(planned_due_date).strip() and not pv:
                 raise ValueError("整改计划完成时间格式必须为 YYYY-MM-DD")
             sets.append("planned_due_date = ?")
             params.append(pv)
+            sets.append("planned_due_manual = 1")
         if is_fixed is not None:
             fv = str(is_fixed).strip()
             if fv not in ("是", "否"):
@@ -2245,8 +2273,8 @@ class PlatformDB:
             sets.append("is_fixed = ?")
             params.append(fv)
         if actual_fix_date is not None:
-            av = str(actual_fix_date).strip()
-            if av and not date_re.match(av):
+            av = normalize_ledger_date(actual_fix_date)
+            if str(actual_fix_date).strip() and not av:
                 raise ValueError("整改实际完成时间格式必须为 YYYY-MM-DD")
             sets.append("actual_fix_date = ?")
             params.append(av)
@@ -2262,6 +2290,239 @@ class PlatformDB:
             conn.execute(f"UPDATE audit_ledger SET {', '.join(sets)} WHERE id = ?", params)
             row = conn.execute("SELECT * FROM audit_ledger WHERE id = ?", (int(entry_id),)).fetchone()
             return self._row_to_ledger(row) if row else None
+
+    def bulk_import_ledger_batch(
+        self,
+        headers: list[str],
+        rows: list[list[str]],
+        *,
+        target_batch: str = "",
+        allowed_pids: set[str] | None = None,
+        updated_by: str = "",
+    ) -> dict:
+        """按批次导入 Excel/CSV 批量更新台账（支持匹配项目名/应用/检查项/问题明细，兼容 Excel 日期序列号）。"""
+        norm_h = [str(h or "").strip() for h in headers]
+
+        def col_idx(*candidates: str) -> int | None:
+            for cand in candidates:
+                for i, h in enumerate(norm_h):
+                    if h == cand:
+                        return i
+            for cand in candidates:
+                for i, h in enumerate(norm_h):
+                    if cand in h:
+                        return i
+            return None
+
+        c_id = col_idx("记录ID", "台账ID", "id")
+        c_batch = col_idx("检查批次号", "批次号", "批次")
+        c_proj = col_idx("项目名称", "项目")
+        c_app = col_idx("应用", "应用名")
+        c_item = col_idx("检查项")
+        c_level = col_idx("问题等级", "等级")
+        c_detail = col_idx("问题明细", "明细")
+        c_need_fix = col_idx("是否需整改")
+        c_planned = col_idx("整改计划完成时间", "计划完成时间")
+        c_is_fixed = col_idx("是否整改完成", "整改完成")
+        c_actual = col_idx("整改实际完成时间", "实际完成时间")
+        c_remark = col_idx("备注")
+
+        if not any(x is not None for x in (c_need_fix, c_planned, c_is_fixed, c_actual, c_remark)):
+            raise ValueError("导入文件未包含任何可修改列（是否需整改 / 整改计划完成时间 / 是否整改完成 / 整改实际完成时间 / 备注）")
+        if c_id is None and (c_proj is None and c_app is None):
+            raise ValueError("导入文件缺少「项目名称」或「应用」列，无法定位台账记录")
+
+        batch_filter = str(target_batch or "").strip()
+        existing_rows = self.list_ledger_entries(batch=batch_filter) if batch_filter else self.list_ledger_entries()
+        if not existing_rows:
+            raise ValueError(f"批次「{batch_filter or '全部'}」暂无可匹配的台账记录")
+
+        def _norm_txt(s: str) -> str:
+            return re.sub(r"\s+", " ", str(s or "").strip()).lower()
+
+        def _norm_batch(s: str) -> str:
+            return re.sub(r"\s+", "", str(s or "").strip()).lower()
+
+        def _extract_item_code(s: str) -> str:
+            m = re.match(r"^\s*([1-8]\.\d{1,2})\b", str(s or ""))
+            return m.group(1) if m else _norm_txt(s)
+
+        by_id: dict[int, dict] = {int(r["id"]): r for r in existing_rows}
+        by_exact: dict[tuple[str, str, str, str], list[dict]] = {}
+        by_prefix: dict[tuple[str, str, str, str], list[dict]] = {}
+        by_item_lv: dict[tuple[str, str, str, str], list[dict]] = {}
+        for r in existing_rows:
+            bk = _norm_batch(r["batch_key"])
+            icode = _extract_item_code(r["item_id"])
+            lv = str(r["level"] or "").upper()
+            det_n = _norm_txt(r["detail"])
+            tit_n = _norm_txt(r["title"])
+            p_keys = {_norm_txt(r["project_name"]), _norm_txt(r["project_id"]), _norm_txt(r["app_name"])}
+            p_keys.discard("")
+            for pk in p_keys:
+                by_exact.setdefault((bk, pk, icode, det_n), []).append(r)
+                if tit_n:
+                    by_exact.setdefault((bk, pk, icode, tit_n), []).append(r)
+                if det_n:
+                    by_prefix.setdefault((bk, pk, icode, det_n[:36]), []).append(r)
+                if tit_n:
+                    by_prefix.setdefault((bk, pk, icode, tit_n[:36]), []).append(r)
+                by_item_lv.setdefault((bk, pk, icode, lv), []).append(r)
+
+        def cell(row: list[str], idx: int | None) -> str:
+            if idx is None or idx >= len(row):
+                return ""
+            return str(row[idx] or "").strip()
+
+        def norm_yn(raw: str) -> str | None:
+            s = raw.strip().lower()
+            if not s:
+                return None
+            if s in ("是", "yes", "y", "true", "1", "已完成", "需整改"):
+                return "是"
+            if s in ("否", "no", "n", "false", "0", "未完成", "不需整改", "无需整改"):
+                return "否"
+            raise ValueError(f"无效的是/否值：{raw!r}（请填写「是」或「否」）")
+
+        updated_cnt, unchanged_cnt, skipped_cnt = 0, 0, 0
+        errors: list[dict] = []
+        now = _now_iso()
+
+        with self._lock, self._connect() as conn:
+            for row_num, row in enumerate(rows, 2):
+                if not any(str(v or "").strip() for v in row):
+                    continue
+                row_batch = cell(row, c_batch)
+                if batch_filter and row_batch:
+                    rb_norm = row_batch.replace(" ", "")
+                    bf_norm = batch_filter.replace(" ", "")
+                    if rb_norm != bf_norm and rb_norm not in bf_norm and bf_norm not in rb_norm:
+                        skipped_cnt += 1
+                        continue
+                eff_batch = _norm_batch(batch_filter or row_batch)
+
+                matched: dict | None = None
+                if c_id is not None:
+                    raw_id = cell(row, c_id)
+                    if raw_id.isdigit():
+                        matched = by_id.get(int(raw_id))
+
+                if matched is None:
+                    p_cands = [_norm_txt(cell(row, c_proj)), _norm_txt(cell(row, c_app))]
+                    p_cands = [x for x in p_cands if x]
+                    icode = _extract_item_code(cell(row, c_item))
+                    det_n = _norm_txt(cell(row, c_detail))
+                    lv = cell(row, c_level).upper()
+                    for pk in p_cands:
+                        hits = by_exact.get((eff_batch, pk, icode, det_n))
+                        if not hits and det_n:
+                            hits = by_prefix.get((eff_batch, pk, icode, det_n[:36]))
+                        if not hits and lv:
+                            cand_hits = by_item_lv.get((eff_batch, pk, icode, lv))
+                            if cand_hits and len(cand_hits) == 1:
+                                hits = cand_hits
+                        if hits:
+                            matched = hits[0]
+                            break
+
+                if matched is None:
+                    skipped_cnt += 1
+                    if len(errors) < 30:
+                        errors.append({"row": row_num, "reason": f"未在目标批次中匹配到记录（{cell(row, c_proj) or cell(row, c_app)} · {cell(row, c_item)}）"})
+                    continue
+
+                if allowed_pids is not None and matched["project_id"] not in allowed_pids:
+                    skipped_cnt += 1
+                    if len(errors) < 30:
+                        errors.append({"row": row_num, "reason": f"无权修改项目「{matched['project_name']}」的台账记录"})
+                    continue
+
+                try:
+                    next_need = norm_yn(cell(row, c_need_fix)) if c_need_fix is not None else None
+                    next_fixed = norm_yn(cell(row, c_is_fixed)) if c_is_fixed is not None else None
+                    raw_planned = cell(row, c_planned) if c_planned is not None else None
+                    raw_actual = cell(row, c_actual) if c_actual is not None else None
+                    next_planned = None
+                    if raw_planned:
+                        next_planned = normalize_ledger_date(raw_planned)
+                        if not next_planned:
+                            raise ValueError(f"整改计划完成时间格式无效：{raw_planned!r}")
+                    next_actual = None
+                    if raw_actual is not None:
+                        next_actual = normalize_ledger_date(raw_actual)
+                        if raw_actual and not next_actual:
+                            raise ValueError(f"整改实际完成时间格式无效：{raw_actual!r}")
+                    next_remark = cell(row, c_remark)[:500] if c_remark is not None else None
+                except ValueError as exc:
+                    skipped_cnt += 1
+                    if len(errors) < 30:
+                        errors.append({"row": row_num, "reason": str(exc)})
+                    continue
+
+                sets: list[str] = []
+                params: list[object] = []
+                if next_need is not None and next_need != matched["need_fix"]:
+                    sets.append("need_fix = ?")
+                    params.append(next_need)
+                    matched["need_fix"] = next_need
+                if next_planned is not None and next_planned != matched["planned_due_date"]:
+                    sets.append("planned_due_date = ?")
+                    params.append(next_planned)
+                    sets.append("planned_due_manual = 1")
+                    matched["planned_due_date"] = next_planned
+                if next_fixed is not None and next_fixed != matched["is_fixed"]:
+                    sets.append("is_fixed = ?")
+                    params.append(next_fixed)
+                    matched["is_fixed"] = next_fixed
+                if next_actual is not None and next_actual != matched["actual_fix_date"]:
+                    sets.append("actual_fix_date = ?")
+                    params.append(next_actual)
+                    matched["actual_fix_date"] = next_actual
+                if next_remark is not None and next_remark != matched["remark"]:
+                    sets.append("remark = ?")
+                    params.append(next_remark)
+                    matched["remark"] = next_remark
+
+                if not sets:
+                    unchanged_cnt += 1
+                    continue
+
+                sets.extend(["updated_by = ?", "updated_at = ?"])
+                params.extend([str(updated_by or "")[:80], now, int(matched["id"])])
+                conn.execute(f"UPDATE audit_ledger SET {', '.join(sets)} WHERE id = ?", params)
+                updated_cnt += 1
+
+        return {
+            "total_rows": len(rows),
+            "updated": updated_cnt,
+            "unchanged": unchanged_cnt,
+            "skipped": skipped_cnt,
+            "errors": errors,
+        }
+
+
+def normalize_ledger_date(raw: object) -> str:
+    """将 YYYY-MM-DD、YYYY/M/D、YYYY.M.D 或 Excel 日期序列号（如 46365）规范化为 YYYY-MM-DD；空返回 ''，非法返回 ''。"""
+    s = str(raw if raw is not None else "").strip()
+    if not s or s in ("—", "-", "无"):
+        return ""
+    # 处理带时间戳的 ISO 字符串（如 2026-12-09 00:00:00 或 2026-12-09T00:00:00）
+    s = s.split("T", 1)[0].split(" ", 1)[0].strip()
+    m = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", s)
+    if m:
+        try:
+            return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+        except ValueError:
+            return ""
+    # Excel 日期序列号（1899-12-30 起算，常见区间 36526=2000-01-01 ~ 73050=2100-01-01）
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        try:
+            serial = int(float(s))
+            if 36526 <= serial <= 73050:
+                return (dt.date(1899, 12, 30) + dt.timedelta(days=serial)).isoformat()
+        except ValueError:
+            pass
+    return ""
 
 
 def derive_app_name(project_name: str, git_url: str = "", project_id: str = "") -> str:

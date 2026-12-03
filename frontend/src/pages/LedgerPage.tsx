@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -14,6 +14,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Upload,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -40,8 +41,9 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // 全部 9 项筛选条件
+  // 全部 9 项筛选条件（首次加载自动定位到最新检查批次）
   const [batch, setBatch] = useState("");
+  const batchInitializedRef = useRef(false);
   const [level, setLevel] = useState("");
   const [project, setProject] = useState("");
   const [dimension, setDimension] = useState("");
@@ -68,6 +70,20 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
   const [saving, setSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
+  // 按批次批量导入弹窗
+  const [importOpen, setImportOpen] = useState(false);
+  const [importBatch, setImportBatch] = useState("");
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importResult, setImportResult] = useState<{
+    total_rows: number;
+    updated: number;
+    unchanged: number;
+    skipped: number;
+    errors: Array<{ row: number; reason: string }>;
+  } | null>(null);
+
   const flashNotice = (msg: string) => {
     setNotice(msg);
     setTimeout(() => setNotice((cur) => (cur === msg ? null : cur)), 3200);
@@ -91,8 +107,9 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
     [batch, level, project, dimension, itemFilter, query, plannedFrom, plannedTo, isFixed, actualFrom, actualTo, overdueOnly]
   );
 
+  const latestBatch = data?.filter_options?.batches?.[0] ?? "";
   const hasFilters = Boolean(
-    batch ||
+    (batch && batch !== latestBatch) ||
       level ||
       project.trim() ||
       dimension ||
@@ -111,6 +128,15 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
     setError(null);
     try {
       const res = await api.ledger(filterParams);
+      if (!batchInitializedRef.current) {
+        batchInitializedRef.current = true;
+        const firstBatch = res.filter_options?.batches?.[0] ?? "";
+        if (!filterParams.batch && firstBatch) {
+          setData(res);
+          setBatch(firstBatch);
+          return;
+        }
+      }
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载代码检查台账失败");
@@ -131,7 +157,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
   }, [filterParams, pageSize]);
 
   const resetFilters = () => {
-    setBatch("");
+    setBatch(latestBatch);
     setLevel("");
     setProject("");
     setDimension("");
@@ -169,6 +195,58 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
       setError(err instanceof Error ? err.message : "导出台账失败");
     } finally {
       setExporting(false);
+    }
+  };
+
+  const openImportModal = () => {
+    const defaultBatch = batch || data?.filter_options?.batches?.[0] || "";
+    setImportBatch(defaultBatch);
+    setImportFile(null);
+    setImportError(null);
+    setImportResult(null);
+    setImportOpen(true);
+  };
+
+  const handleImportSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!importBatch) {
+      setImportError("请先选择要批量修改的目标检查批次");
+      return;
+    }
+    if (!importFile) {
+      setImportError("请先选择导出的 .xlsx 或 .csv 台账文件");
+      return;
+    }
+    setImporting(true);
+    setImportError(null);
+    setImportResult(null);
+    try {
+      const content_base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const resStr = typeof reader.result === "string" ? reader.result : "";
+          const idx = resStr.indexOf(",");
+          resolve(idx >= 0 ? resStr.slice(idx + 1) : resStr);
+        };
+        reader.onerror = () => reject(new Error("读取本地文件失败"));
+        reader.readAsDataURL(importFile);
+      });
+      const res = await api.importLedgerBatch({
+        batch: importBatch,
+        filename: importFile.name,
+        content_base64,
+      });
+      setImportResult(res);
+      flashNotice(`批次导入完成：成功更新 ${res.updated} 条，无变更 ${res.unchanged} 条，跳过 ${res.skipped} 条`);
+      if (batch !== importBatch) {
+        setBatch(importBatch);
+      } else {
+        await loadLedger();
+      }
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : "批量导入台账失败");
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -346,11 +424,21 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
             )}
             <button
               type="button"
+              className="btn"
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              disabled={opts.batches.length === 0}
+              onClick={openImportModal}
+              title="按选定批次上传修改后的 Excel (.xlsx) 或 CSV 批量更新整改状态与备注"
+            >
+              <Upload size={13} /> 按批次导入修改
+            </button>
+            <button
+              type="button"
               className="btn btn-primary"
               style={{ padding: "4px 10px", fontSize: 12 }}
               disabled={exporting || items.length === 0}
               onClick={() => void handleExport("xlsx")}
-              title="按当前筛选结果导出标准 13 列 Excel (.xlsx) 台账"
+              title="按当前筛选结果导出标准 16 列 Excel (.xlsx) 台账"
             >
               <FileSpreadsheet size={13} /> 导出 Excel (.xlsx)
             </button>
@@ -822,6 +910,136 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                   </button>
                   <button type="submit" className="btn btn-primary" disabled={saving}>
                     <Save size={14} /> {saving ? "保存中…" : "保存填报"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* 按批次导入批量修改弹窗 */}
+      {importOpen &&
+        createPortal(
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ledger-import-modal-title"
+            onClick={() => !importing && setImportOpen(false)}
+          >
+            <div
+              className="modal-dialog"
+              style={{ width: "min(560px, 94vw)" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+                <div id="ledger-import-modal-title" style={{ fontSize: 16, fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Upload size={16} /> 按批次导入批量修改台账
+                </div>
+                <button
+                  type="button"
+                  className="confirm-close-btn"
+                  disabled={importing}
+                  onClick={() => setImportOpen(false)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div
+                style={{
+                  padding: "9px 11px",
+                  borderRadius: 8,
+                  background: "var(--bg-2)",
+                  fontSize: 12.5,
+                  marginBottom: 14,
+                  lineHeight: 1.55,
+                }}
+              >
+                <div>
+                  <b>推荐用法：</b>先选择目标检查批次并点击「导出 Excel (.xlsx)」或「导出 CSV」，在表格中批量修改以下 5 列后直接回传：
+                </div>
+                <div className="muted" style={{ marginTop: 3 }}>
+                  可更新字段：<code>是否需整改</code>、<code>整改计划完成时间</code>、<code>是否整改完成</code>、<code>整改实际完成时间</code>、<code>备注</code>（其余列仅用于自动定位记录，不会被覆盖）。
+                </div>
+              </div>
+
+              <form onSubmit={(e) => void handleImportSubmit(e)} style={{ display: "grid", gap: 12 }}>
+                <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
+                  <span style={{ fontWeight: 600 }}>目标检查批次（必填）</span>
+                  <select
+                    value={importBatch}
+                    onChange={(e) => setImportBatch(e.target.value)}
+                    disabled={importing}
+                    required
+                  >
+                    <option value="">请选择检查批次…</option>
+                    {opts.batches.map((b) => (
+                      <option key={b} value={b}>
+                        {b}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
+                  <span style={{ fontWeight: 600 }}>选择台账文件（.xlsx / .csv）</span>
+                  <input
+                    type="file"
+                    accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
+                    disabled={importing}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] ?? null;
+                      setImportFile(f);
+                      setImportError(null);
+                    }}
+                  />
+                  {importFile && (
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      已选择：{importFile.name}（{(importFile.size / 1024).toFixed(1)} KB）
+                    </span>
+                  )}
+                </label>
+
+                {importError && (
+                  <div style={{ color: "var(--critical)", fontSize: 12.5 }}>{importError}</div>
+                )}
+
+                {importResult && (
+                  <div
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: 8,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-2)",
+                      fontSize: 12.5,
+                      display: "grid",
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, color: "var(--good)" }}>
+                      导入完成：共读取 {importResult.total_rows} 行 · 成功更新 {importResult.updated} 条 · 无变更{" "}
+                      {importResult.unchanged} 条 · 跳过/未匹配 {importResult.skipped} 条
+                    </div>
+                    {importResult.errors.length > 0 && (
+                      <div style={{ maxHeight: 140, overflowY: "auto", fontSize: 12, color: "var(--critical)", display: "grid", gap: 2 }}>
+                        {importResult.errors.map((er, idx) => (
+                          <div key={idx}>
+                            第 {er.row} 行：{er.reason}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button type="button" className="btn" disabled={importing} onClick={() => setImportOpen(false)}>
+                    {importResult ? "完成关闭" : "取消"}
+                  </button>
+                  <button type="submit" className="btn btn-primary" disabled={importing || !importBatch || !importFile}>
+                    <Upload size={14} /> {importing ? "导入处理中…" : "开始批量导入"}
                   </button>
                 </div>
               </form>

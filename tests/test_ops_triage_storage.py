@@ -752,8 +752,8 @@ class OpsTriageStorageTests(unittest.TestCase):
         self.assertEqual(p0_row["app_name"], "a")
         self.assertEqual(p0_row["git_url"], "https://git.example.com/a.git")
         self.assertEqual(p0_row["branch"], "main")
-        # 同指纹问题首次出现在 2025-01-01，继承其原始 5 工作日时限（2025-01-08），防止重扫不断推迟截止日
-        self.assertEqual(p0_row["planned_due_date"], platform_db.calc_planned_due_date("2025-01-01", "P0"))
+        # 未人工改过的台账，整改计划完成时间应严格按当前批次日期计算（2026-11-24 + 5 工作日 = 2026-12-01）
+        self.assertEqual(p0_row["planned_due_date"], platform_db.calc_planned_due_date("2026-11-24", "P0"))
         self.assertEqual(p0_row["need_fix"], "是")
         self.assertEqual(p0_row["is_fixed"], "否")
 
@@ -768,18 +768,22 @@ class OpsTriageStorageTests(unittest.TestCase):
         self.assertEqual(upd["item"]["is_fixed"], "是")
         self.assertEqual(upd["item"]["planned_due_date"], "2026-12-05")
 
-        # 写入一个新批次 2026-12-01 / cur6 包含相同指纹问题，验证跨批次自动继承人工填报
+        # 写入一个新批次 2026-12-01 / cur6：
+        # - 人工修改过的 P0 自动继承人工填报（包括人工指定的计划时间 2026-12-05）
+        # - 未人工修改过的 P1 计划时间按新批次日期 2026-12-01 + 10 工作日计算
         self._seed_run("2026-12-01", "cur6", include_report=True)
-        code, led_new = sa.request("GET", "/api/ledger?batch=2026-12-01%20/%20cur6&level=P0")
+        code, led_new_all = sa.request("GET", "/api/ledger?batch=2026-12-01%20/%20cur6")
         self.assertEqual(code, 200)
-        self.assertEqual(len(led_new["items"]), 1)
-        inherited_row = led_new["items"][0]
+        self.assertEqual(len(led_new_all["items"]), 2)
+        inherited_row = next(x for x in led_new_all["items"] if x["level"] == "P0")
+        untouched_p1 = next(x for x in led_new_all["items"] if x["level"] == "P1")
         self.assertEqual(inherited_row["planned_due_date"], "2026-12-05")
         self.assertEqual(inherited_row["is_fixed"], "是")
         self.assertEqual(inherited_row["actual_fix_date"], "2026-12-01")
         self.assertEqual(inherited_row["remark"], "已补充鉴权注解并通过复测")
+        self.assertEqual(untouched_p1["planned_due_date"], platform_db.calc_planned_due_date("2026-12-01", "P1"))
 
-        # 导出 Excel (.xlsx) 并核对 13 列模板表头完全一致
+        # 导出 Excel (.xlsx) 并核对 16 列模板表头完全一致
         code, xlsx_raw = sa.request_raw("GET", "/api/ledger/export?format=xlsx&batch=2026-12-01%20/%20cur6&level=P0")
         self.assertEqual(code, 200)
         self.assertTrue(xlsx_raw.startswith(b"PK\x03\x04"))
@@ -793,6 +797,72 @@ class OpsTriageStorageTests(unittest.TestCase):
                 self.assertIn(header, sheet_xml)
             self.assertIn("https://git.example.com/a.git", sheet_xml)
             self.assertIn("已补充鉴权注解并通过复测", sheet_xml)
+
+        # 4. 验证按批次导入（.xlsx + Excel 序列号日期 & .csv + 斜杠日期）批量修改台账
+        import base64
+        import xlsx_export
+
+        xlsx_headers, xlsx_rows = xlsx_export.parse_xlsx_bytes(xlsx_raw)
+        self.assertEqual(len(xlsx_rows), 1)
+        # 构造一个修改后的 .xlsx（批量修改 P1 行，测试 Excel 日期序列号 46365 -> 2026-12-09）
+        mod_xlsx = xlsx_export.build_xlsx_bytes(
+            xlsx_headers,
+            [[
+                1,
+                "2026-12-01 / cur6",
+                untouched_p1["project_name"],
+                untouched_p1["app_name"],
+                untouched_p1["git_url"],
+                untouched_p1["branch"],
+                untouched_p1["owner"],
+                untouched_p1["dimension"],
+                f"{untouched_p1['item_id']} {untouched_p1['item_name']}".strip(),
+                "P1",
+                untouched_p1["detail"],
+                "是",
+                "46365",
+                "是",
+                "2026/12/3",
+                "Excel按批次导入已整改",
+            ]],
+            sheet_name="代码检查记录台账",
+        )
+        code, imp_xlsx = sa.request("POST", "/api/ledger/import", {
+            "batch": "2026-12-01 / cur6",
+            "filename": "ledger_batch_edit.xlsx",
+            "content_base64": base64.b64encode(mod_xlsx).decode("ascii"),
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(imp_xlsx["updated"], 1)
+        self.assertEqual(imp_xlsx["skipped"], 0)
+
+        code, after_xlsx = sa.request("GET", "/api/ledger?batch=2026-12-01%20/%20cur6&level=P1")
+        self.assertEqual(code, 200)
+        p1_after = after_xlsx["items"][0]
+        self.assertEqual(p1_after["planned_due_date"], "2026-12-09")
+        self.assertEqual(p1_after["is_fixed"], "是")
+        self.assertEqual(p1_after["actual_fix_date"], "2026-12-03")
+        self.assertEqual(p1_after["remark"], "Excel按批次导入已整改")
+
+        # 测试 CSV 导入批量修改备注（空计划时间不清空原有日期）
+        csv_body = (
+            "检查批次号,项目名称,检查项,问题等级,问题明细,是否需整改,整改计划完成时间,是否整改完成,整改实际完成时间,备注\n"
+            f"2026-12-01 / cur6,{untouched_p1['project_name']},{untouched_p1['item_id']},P1,{untouched_p1['detail']},否,,是,2026-12-04,CSV二次修订备注\n"
+        )
+        code, imp_csv = sa.request("POST", "/api/ledger/import", {
+            "batch": "2026-12-01 / cur6",
+            "filename": "ledger_edit.csv",
+            "csv_text": csv_body,
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(imp_csv["updated"], 1)
+        code, after_csv = sa.request("GET", "/api/ledger?batch=2026-12-01%20/%20cur6&level=P1")
+        self.assertEqual(code, 200)
+        p1_csv = after_csv["items"][0]
+        self.assertEqual(p1_csv["need_fix"], "否")
+        self.assertEqual(p1_csv["planned_due_date"], "2026-12-09")  # 空值不覆盖
+        self.assertEqual(p1_csv["actual_fix_date"], "2026-12-04")
+        self.assertEqual(p1_csv["remark"], "CSV二次修订备注")
 
 
 if __name__ == "__main__":

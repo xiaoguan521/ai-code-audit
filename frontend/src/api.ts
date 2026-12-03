@@ -344,6 +344,18 @@ export const api = {
     request<{ synced_batches: number; inserted: number; inherited: number; updated: number }>("/api/ledger/sync", {
       method: "POST",
     }),
+  importLedgerBatch: (payload: { batch: string; filename: string; content_base64?: string; csv_text?: string }) =>
+    request<{
+      total_rows: number;
+      updated: number;
+      unchanged: number;
+      skipped: number;
+      errors: Array<{ row: number; reason: string }>;
+    }>("/api/ledger/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   updateLedgerEntry: (
     id: number,
     payload: {
