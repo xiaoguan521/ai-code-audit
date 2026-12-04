@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Calendar,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -25,8 +26,9 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { CodeChangeReportModal } from "../components/CodeChangeReportModal";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import type { AuthUser, CatalogProject, GitProbeResult, StaleThresholds } from "../types";
+import type { AuthUser, CatalogProject, CodeChangeReportType, GitProbeResult, StaleThresholds } from "../types";
 import { downloadBlob, sanitizeFilename } from "../utils/markdown";
 
 interface Props {
@@ -303,13 +305,16 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
   const [warnDaysInput, setWarnDaysInput] = useState("90");
   const [critDaysInput, setCritDaysInput] = useState("180");
 
-  // 批量修改负责人 / 部门弹窗
+  // 批量修改项目经理 / 板块弹窗
   const [showBatchMeta, setShowBatchMeta] = useState(false);
   const [batchDeptEnabled, setBatchDeptEnabled] = useState(false);
   const [batchDeptVal, setBatchDeptVal] = useState("");
   const [batchOwnerEnabled, setBatchOwnerEnabled] = useState(true);
   const [batchOwnerMode, setBatchOwnerMode] = useState<"replace" | "append" | "remove">("replace");
   const [batchOwnerVal, setBatchOwnerVal] = useState("");
+
+  // 周 / 月代码变更报告弹窗
+  const [codeChangeReportType, setCodeChangeReportType] = useState<CodeChangeReportType | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -788,7 +793,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
     const ids = [...selectedIds];
     if (ids.length === 0) return;
     if (!batchDeptEnabled && !batchOwnerEnabled) {
-      pushToast("error", "请至少勾选一项要修改的字段（部门或负责人）");
+      pushToast("error", "请至少勾选一项要修改的字段（板块或项目经理）");
       return;
     }
     setBusy(true);
@@ -800,7 +805,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
       });
       setShowBatchMeta(false);
       setSelectedIds(new Set());
-      pushToast("success", `已批量更新 ${res.updated} 个项目的负责人 / 部门信息`);
+      pushToast("success", `已批量更新 ${res.updated} 个项目的项目经理 / 板块信息`);
       await loadData();
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : "批量修改失败");
@@ -960,6 +965,24 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
               type="button"
               className="btn"
               style={{ padding: "4px 10px", fontSize: 12 }}
+              title="按项目维度生成每周代码变更报告（支持 Markdown / Word / PDF 下载）"
+              onClick={() => setCodeChangeReportType("weekly")}
+            >
+              <Calendar size={13} /> 周代码变更报告
+            </button>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              title="按板块、项目名称、应用、项目经理四个维度生成月度代码变更报告（支持 Markdown / Word / PDF 下载）"
+              onClick={() => setCodeChangeReportType("monthly")}
+            >
+              <FileText size={13} /> 月代码变更报告
+            </button>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "4px 10px", fontSize: 12 }}
               disabled={filtered.length === 0}
               title={hasActiveFilters ? "按当前筛选条件导出 CSV（含仓库异常与周修改量）" : "导出全量清册 CSV（含仓库异常与周修改量）"}
               onClick={() => {
@@ -1053,7 +1076,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
             <option value="归档">归档</option>
           </select>
           <select value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
-            <option value="">全部部门</option>
+            <option value="">全部板块</option>
             {departments.map((d) => (
               <option key={d} value={d}>
                 {d}
@@ -1062,7 +1085,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
           </select>
           {isAdmin && (
             <select value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value)}>
-              <option value="">全部负责人</option>
+              <option value="">全部项目经理</option>
               {uniqueOwners.map((o) => (
                 <option key={o} value={o}>
                   {o}
@@ -1084,7 +1107,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
             <option value="unknown">尚未校验</option>
           </select>
           <input
-            placeholder="搜索项目 ID / 名称 / 负责人 / 仓库地址 / 分支 / 异常原因"
+            placeholder="搜索项目 ID / 名称 / 项目经理 / 仓库地址 / 分支 / 异常原因"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             style={{ minWidth: 220, flex: "1 1 220px", maxWidth: 340 }}
@@ -1155,7 +1178,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                   setShowBatchMeta(true);
                 }}
               >
-                <Users size={12} /> 改负责人/部门
+                <Users size={12} /> 改项目经理/板块
               </button>
               <button
                 type="button"
@@ -1218,9 +1241,9 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                   项目{sortArrow("name")}
                 </th>
                 <th className="sortable" onClick={() => toggleSort("department")}>
-                  部门{sortArrow("department")}
+                  板块{sortArrow("department")}
                 </th>
-                <th>负责人</th>
+                <th>项目经理</th>
                 <th>仓库地址与分支</th>
                 <th>状态</th>
                 <th className="num sortable" onClick={() => toggleSort("loc")}>
@@ -1717,7 +1740,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                 />
               </label>
               <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
-                <span className="muted">所属部门</span>
+                <span className="muted">所属板块</span>
                 <input
                   list="dept-suggestions"
                   value={form.department || ""}
@@ -1731,7 +1754,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                 </datalist>
               </label>
               <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
-                <span className="muted">负责人（多负责人用顿号、分隔）</span>
+                <span className="muted">项目经理（多项目经理用顿号、分隔）</span>
                 <input
                   list="owner-suggestions"
                   value={form.owner || ""}
@@ -2035,7 +2058,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
         </div>
       )}
 
-      {/* 批量修改负责人 / 部门弹窗 */}
+      {/* 批量修改项目经理 / 板块弹窗 */}
       {showBatchMeta && (
         <div className="modal-backdrop" onClick={() => setShowBatchMeta(false)}>
           <form
@@ -2045,7 +2068,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
             onSubmit={(e) => void handleBatchMetaSubmit(e)}
           >
             <div className="card-title">
-              <span>批量修改负责人 / 部门（已选 {selectedIds.size} 个项目）</span>
+              <span>批量修改项目经理 / 板块（已选 {selectedIds.size} 个项目）</span>
               <button type="button" className="btn" onClick={() => setShowBatchMeta(false)}>
                 关闭
               </button>
@@ -2069,7 +2092,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                   checked={batchOwnerEnabled}
                   onChange={(e) => setBatchOwnerEnabled(e.target.checked)}
                 />
-                调整负责人（适合离职交接或新增协作者）
+                调整项目经理（适合离职交接或新增协作者）
               </label>
               {batchOwnerEnabled && (
                 <div style={{ display: "grid", gridTemplateColumns: "130px 1fr", gap: 8 }}>
@@ -2077,9 +2100,9 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                     value={batchOwnerMode}
                     onChange={(e) => setBatchOwnerMode(e.target.value as "replace" | "append" | "remove")}
                   >
-                    <option value="replace">替换为新负责人</option>
-                    <option value="append">追加负责人</option>
-                    <option value="remove">移除指定负责人</option>
+                    <option value="replace">替换为新项目经理</option>
+                    <option value="append">追加项目经理</option>
+                    <option value="remove">移除指定项目经理</option>
                   </select>
                   <input
                     list="batch-owner-suggestions"
@@ -2106,13 +2129,13 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                   checked={batchDeptEnabled}
                   onChange={(e) => setBatchDeptEnabled(e.target.checked)}
                 />
-                调整所属部门
+                调整所属板块
               </label>
               {batchDeptEnabled && (
                 <>
                   <input
                     list="batch-dept-suggestions"
-                    placeholder="填写新部门名称（例如 研发一部）"
+                    placeholder="填写新板块名称（例如 工具研发）"
                     value={batchDeptVal}
                     onChange={(e) => setBatchDeptVal(e.target.value)}
                   />
@@ -2150,6 +2173,14 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
         onConfirm={() => void handleConfirmExecute()}
         onCancel={() => setConfirmState(null)}
       />
+
+      {/* 周 / 月代码变更报告弹窗 */}
+      {codeChangeReportType && (
+        <CodeChangeReportModal
+          initialType={codeChangeReportType}
+          onClose={() => setCodeChangeReportType(null)}
+        />
+      )}
 
       {/* 右下角悬浮 Toast 提示 */}
       {toasts.length > 0 && (

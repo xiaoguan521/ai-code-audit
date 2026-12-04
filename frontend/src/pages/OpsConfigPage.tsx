@@ -832,7 +832,7 @@ export function OpsConfigPage() {
                     checked={smtp.auto_send_on_batch}
                     onChange={(e) => setSmtp({ ...smtp, auto_send_on_batch: e.target.checked })}
                   />
-                  批次扫描结束后自动按负责人聚合发邮件
+                  批次扫描结束后自动按项目经理聚合发邮件
                 </label>
               </div>
 
@@ -978,7 +978,7 @@ export function OpsConfigPage() {
                         <td>
                           <span className="chip">
                             {log.recipient_type === "owner"
-                              ? "负责人"
+                              ? "项目经理"
                               : log.recipient_type === "summary"
                               ? "管理层汇总"
                               : "测试"}

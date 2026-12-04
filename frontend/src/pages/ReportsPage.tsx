@@ -23,6 +23,36 @@ function csvCell(v: string): string {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+function getIsoWeekFromDate(dateStr?: string): string {
+  const d = dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
+    ? new Date(`${dateStr}T00:00:00Z`)
+    : (() => {
+        const n = new Date();
+        return new Date(Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()));
+      })();
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, "0")}`;
+}
+
+function shiftIsoWeek(weekStr: string, deltaWeeks: number): string {
+  const m = /^(\d{4})-W(\d{1,2})$/i.exec(weekStr.trim());
+  if (!m) return getIsoWeekFromDate();
+  const year = Number(m[1]);
+  const week = Number(m[2]);
+  const jan4 = new Date(Date.UTC(year, 0, 4));
+  const jan4Day = jan4.getUTCDay() || 7;
+  const mondayW1 = new Date(jan4.getTime() - (jan4Day - 1) * 86400000);
+  const targetDay = new Date(mondayW1.getTime() + (week - 1 + deltaWeeks) * 7 * 86400000);
+  const thursday = new Date(targetDay.getTime() + 3 * 86400000);
+  const isoYear = thursday.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const weekNo = Math.ceil(((thursday.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${isoYear}-W${String(weekNo).padStart(2, "0")}`;
+}
+
 interface Props {
   currentUser?: AuthUser | null;
   initialTarget: { date: string; runId: string; target: string } | null;
@@ -45,6 +75,8 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
 
   const [levelFilter, setLevelFilter] = useState("");
   const [reportLevel, setReportLevel] = useState<"" | "P0" | "P1" | "P2_P3">("");
+  const [weeklyPeriod, setWeeklyPeriod] = useState<string>(() => getIsoWeekFromDate(initialTarget?.date));
+  const [weeklyRefreshKey, setWeeklyRefreshKey] = useState(0);
   const [triageFilter, setTriageFilter] = useState("");
   const [issueQuery, setIssueQuery] = useState("");
   const [projectSearch, setProjectSearch] = useState("");
@@ -97,11 +129,22 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
       .catch(() => setRunDetail(null));
   }, [date, runId, isAdmin]);
 
-  const isFilteredReportMode = Boolean(reportLevel);
+  const isWeeklySummaryMode = target === "_weekly_summary";
+  const isFilteredReportMode = !isWeeklySummaryMode && Boolean(reportLevel);
 
   useEffect(() => {
-    if (!date || !runId) return;
     setError(null);
+    if (isWeeklySummaryMode) {
+      api
+        .weeklySummaryReport(weeklyPeriod)
+        .then(setReport)
+        .catch((err) => {
+          setReport(null);
+          setError(err instanceof Error ? err.message : "加载跨批次每周汇总报告失败");
+        });
+      return;
+    }
+    if (!date || !runId) return;
     if (isFilteredReportMode) {
       const pidParam = target && target !== "_summary" ? target : "";
       const qParam = pidParam ? "" : projectSearch.trim();
@@ -126,7 +169,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
         setReport(null);
         setError(err instanceof Error ? err.message : "加载报告失败");
       });
-  }, [date, runId, target, reportLevel, projectSearch, isFilteredReportMode]);
+  }, [date, runId, target, reportLevel, projectSearch, isFilteredReportMode, isWeeklySummaryMode, weeklyPeriod, weeklyRefreshKey]);
 
   const { html, toc } = useMemo(() => {
     if (!report?.markdown) return { html: "", toc: [] as TocItem[] };
@@ -210,6 +253,10 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
 
   const handleDownloadMd = () => {
     if (!report?.markdown) return;
+    if (isWeeklySummaryMode) {
+      downloadMarkdown(report.title || `跨批次每周质量汇总报告_${weeklyPeriod}`, report.markdown);
+      return;
+    }
     if (isFilteredReportMode) {
       const parts = ["AI代码质量审查报告", date, runId];
       if (target && target !== "_summary") parts.push(target);
@@ -237,11 +284,13 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
   };
 
   const handleDownloadDocx = async (refresh = false) => {
-    if (!date || !runId) return;
+    if (!isWeeklySummaryMode && (!date || !runId)) return;
     setExportBusy(true);
     setError(null);
     try {
-      if (isFilteredReportMode) {
+      if (isWeeklySummaryMode) {
+        await api.downloadWeeklySummaryDocx(weeklyPeriod, report?.title);
+      } else if (isFilteredReportMode) {
         const pidParam = target && target !== "_summary" ? target : "";
         await api.downloadFilteredBatchReportDocx(date, runId, {
           level: reportLevel,
@@ -260,7 +309,9 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
 
   const handleExportPdf = () => {
     if (!report?.markdown) return;
-    const base = isFilteredReportMode
+    const base = isWeeklySummaryMode
+      ? report.title || `跨批次每周质量汇总报告_${weeklyPeriod}`
+      : isFilteredReportMode
       ? `AI代码质量审查报告_${date}_${runId}_${reportLevel.replace("_", "-")}`
       : `${date}_${target === "_summary" ? "summary" : target}`;
     let banner = "";
@@ -283,7 +334,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
     if (!report?.issues) return;
     const isAgg = report.type === "filtered";
     const header = isAgg
-      ? ["项目名称", "项目ID", "部门", "负责人", "编号", "等级", "质量八性", "检查项", "问题标题", "证据", "影响", "修复建议", "工作量"]
+      ? ["项目名称", "项目ID", "板块", "项目经理", "编号", "等级", "质量八性", "检查项", "问题标题", "证据", "影响", "修复建议", "工作量"]
       : ["ID", "等级", "检查项", "处置状态", "处置说明", "问题标题", "证据", "影响", "修复建议", "工作量"];
     const sourceList = isAgg ? report.issues : filteredIssues;
     const lines = [
@@ -357,6 +408,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
           />
 
           <select value={target} onChange={(e) => setTarget(e.target.value)} style={{ maxWidth: 260 }}>
+            <option value="_weekly_summary">跨批次每周汇总报告</option>
             {isAdmin && (
               <option value="_summary">
                 {isFilteredReportMode ? "该批次全部项目（按等级汇总）" : "跨项目汇总报告 (_summary.md)"}
@@ -371,48 +423,93 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
             ))}
           </select>
 
-          <div className="weekday-group" title="按问题等级筛选并输出《AI代码质量审查报告》">
-            {(
-              [
-                ["", "完整报告"],
-                ["P0", "P0"],
-                ["P1", "P1"],
-                ["P2_P3", "P2/P3"],
-              ] as const
-            ).map(([val, label]) => (
+          {isWeeklySummaryMode ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <button
-                key={val || "all"}
                 type="button"
-                className={`weekday-btn ${reportLevel === val ? "active" : ""}`}
-                onClick={() => setReportLevel(val)}
+                className="btn"
+                style={{ padding: "5px 8px", fontSize: 12 }}
+                onClick={() => setWeeklyPeriod((p) => shiftIsoWeek(p, -1))}
               >
-                {label}
+                <ChevronLeft size={13} /> 上一周
               </button>
-            ))}
-          </div>
-
-          {!isFilteredReportMode && (
+              <input
+                type="week"
+                value={weeklyPeriod}
+                onChange={(e) => e.target.value && setWeeklyPeriod(e.target.value)}
+                style={{ width: 155, padding: "5px 8px", fontSize: 12.5 }}
+              />
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "5px 8px", fontSize: 12 }}
+                onClick={() => setWeeklyPeriod((p) => shiftIsoWeek(p, 1))}
+              >
+                下一周 <ChevronRight size={13} />
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "5px 8px", fontSize: 12 }}
+                onClick={() => setWeeklyPeriod(getIsoWeekFromDate())}
+              >
+                本周
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "5px 8px", fontSize: 12 }}
+                onClick={() => setWeeklyRefreshKey((k) => k + 1)}
+              >
+                <RefreshCw size={13} /> 刷新
+              </button>
+            </div>
+          ) : (
             <>
-              <button
-                className="btn"
-                style={{ padding: "6px 8px" }}
-                disabled={currentIdx <= 0}
-                title="上一份报告"
-                onClick={() => currentIdx > 0 && setTarget(targetOrder[currentIdx - 1])}
-              >
-                <ChevronLeft size={14} />
-              </button>
-              <button
-                className="btn"
-                style={{ padding: "6px 8px" }}
-                disabled={currentIdx < 0 || currentIdx >= targetOrder.length - 1}
-                title="下一份报告"
-                onClick={() =>
-                  currentIdx >= 0 && currentIdx < targetOrder.length - 1 && setTarget(targetOrder[currentIdx + 1])
-                }
-              >
-                <ChevronRight size={14} />
-              </button>
+              <div className="weekday-group" title="按问题等级筛选并输出《AI代码质量审查报告》">
+                {(
+                  [
+                    ["", "完整报告"],
+                    ["P0", "P0"],
+                    ["P1", "P1"],
+                    ["P2_P3", "P2/P3"],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val || "all"}
+                    type="button"
+                    className={`weekday-btn ${reportLevel === val ? "active" : ""}`}
+                    onClick={() => setReportLevel(val)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {!isFilteredReportMode && (
+                <>
+                  <button
+                    className="btn"
+                    style={{ padding: "6px 8px" }}
+                    disabled={currentIdx <= 0}
+                    title="上一份报告"
+                    onClick={() => currentIdx > 0 && setTarget(targetOrder[currentIdx - 1])}
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                  <button
+                    className="btn"
+                    style={{ padding: "6px 8px" }}
+                    disabled={currentIdx < 0 || currentIdx >= targetOrder.length - 1}
+                    title="下一份报告"
+                    onClick={() =>
+                      currentIdx >= 0 && currentIdx < targetOrder.length - 1 && setTarget(targetOrder[currentIdx + 1])
+                    }
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </>
+              )}
             </>
           )}
 

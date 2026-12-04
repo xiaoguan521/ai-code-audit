@@ -11,7 +11,7 @@ interface Props {
 const ROLE_LABELS: Record<UserRole, string> = {
   superadmin: "超级管理员（运维）",
   admin: "管理员",
-  user: "普通用户（负责人）",
+  user: "普通用户（项目经理）",
 };
 
 export function UsersPage({ currentUser }: Props) {
@@ -44,7 +44,7 @@ export function UsersPage({ currentUser }: Props) {
   const [resetTarget, setResetTarget] = useState<AuthUser | null>(null);
   const [resetPass, setResetPass] = useState("Sy@123456");
 
-  // 从项目负责人批量生成向导
+  // 从项目经理批量生成向导
   const [showBatch, setShowBatch] = useState(false);
   const [emailDomain, setEmailDomain] = useState("shineyue.com");
   const [batchPassword, setBatchPassword] = useState("Sy@123456");
@@ -168,7 +168,7 @@ export function UsersPage({ currentUser }: Props) {
       setPreviewRows(res.items.map((it) => ({ ...it, selected: !it.exists })));
       setShowBatch(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "读取项目负责人失败");
+      setError(err instanceof Error ? err.message : "读取项目经理失败");
     } finally {
       setBatchBusy(false);
     }
@@ -177,7 +177,7 @@ export function UsersPage({ currentUser }: Props) {
   const handleBatchCreate = async () => {
     const selected = previewRows.filter((r) => r.selected && !r.exists);
     if (selected.length === 0) {
-      setError("请至少勾选一位待生成的负责人");
+      setError("请至少勾选一位待生成的项目经理");
       return;
     }
     setBatchBusy(true);
@@ -245,7 +245,7 @@ export function UsersPage({ currentUser }: Props) {
                   disabled={batchBusy}
                   onClick={() => void loadBatchPreview()}
                 >
-                  <UserPlus size={14} /> 从项目负责人批量生成
+                  <UserPlus size={14} /> 从项目经理批量生成
                 </button>
                 <button
                   type="button"
@@ -268,7 +268,7 @@ export function UsersPage({ currentUser }: Props) {
               <thead>
                 <tr>
                   <th>用户名</th>
-                  <th>姓名（匹配负责人）</th>
+                  <th>姓名（匹配项目经理）</th>
                   <th>角色</th>
                   <th>公司邮箱</th>
                   <th>状态</th>
@@ -425,13 +425,13 @@ export function UsersPage({ currentUser }: Props) {
               required
             />
             <input
-              placeholder="中文姓名（用于自动匹配项目负责人，如 王秀丽）"
+              placeholder="中文姓名（用于自动匹配项目经理，如 王秀丽）"
               value={newDisplay}
               onChange={(e) => setNewDisplay(e.target.value)}
               required
             />
             <select value={newRole} onChange={(e) => setNewRole(e.target.value as UserRole)} disabled={!isSuper}>
-              <option value="user">普通用户（负责人，仅可见及触发本人项目）</option>
+              <option value="user">普通用户（项目经理，仅可见及触发本人项目）</option>
               {isSuper && <option value="admin">管理员（管理项目/提示词/普通用户与全部扫描）</option>}
               {isSuper && <option value="superadmin">超级管理员（运维，全部权限含模型与角色管理）</option>}
             </select>
@@ -488,7 +488,7 @@ export function UsersPage({ currentUser }: Props) {
               required
             />
             <select value={editRole} onChange={(e) => setEditRole(e.target.value as UserRole)} disabled={!isSuper}>
-              <option value="user">普通用户（负责人）</option>
+              <option value="user">普通用户（项目经理）</option>
               {isSuper && <option value="admin">管理员</option>}
               {isSuper && <option value="superadmin">超级管理员（运维）</option>}
             </select>
@@ -549,7 +549,7 @@ export function UsersPage({ currentUser }: Props) {
         </div>
       )}
 
-      {/* 从项目负责人批量生成向导 */}
+      {/* 从项目经理批量生成向导 */}
       {showBatch && (
         <div
           style={{
@@ -569,7 +569,7 @@ export function UsersPage({ currentUser }: Props) {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="card-title" style={{ flexWrap: "wrap" }}>
-              <span>从现有项目负责人批量生成普通用户（支持自定义全拼与邮箱）</span>
+              <span>从现有项目经理批量生成普通用户（支持自定义全拼与邮箱）</span>
               <button type="button" className="btn" onClick={() => setShowBatch(false)}>
                 关闭
               </button>
@@ -607,7 +607,7 @@ export function UsersPage({ currentUser }: Props) {
                 <thead>
                   <tr>
                     <th style={{ width: 36 }}>选</th>
-                    <th>负责人姓名</th>
+                    <th>项目经理姓名</th>
                     <th>登录用户名（可改）</th>
                     <th>公司邮箱（可改）</th>
                     <th>角色</th>

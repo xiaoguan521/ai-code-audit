@@ -381,7 +381,7 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
         if (c2 !== 0) return c2;
         return a.project_name.localeCompare(b.project_name, "zh-CN");
       });
-      const header = ["部门", "项目名称", "项目ID", "负责人", "状态", "原因分类", "总评分", "耗时", "详细说明"];
+      const header = ["板块", "项目名称", "项目ID", "项目经理", "状态", "原因分类", "总评分", "耗时", "详细说明"];
       const lines = [
         header.map(csvCell).join(","),
         ...sortedExport.map((it) => {
@@ -706,7 +706,7 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
             排队中 ({queuedCount})
           </button>
           <input
-            placeholder="筛选部门 / 项目名 / 负责人 / 原因"
+            placeholder="筛选板块 / 项目名 / 项目经理 / 原因"
             value={progQuery}
             onChange={(e) => setProgQuery(e.target.value)}
             style={{ minWidth: 200 }}
@@ -744,7 +744,7 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
               style={{ padding: "4px 9px", fontSize: 12 }}
               onClick={() => setExpandAllOverride(true)}
             >
-              展开全部部门 ({groups.length})
+              展开全部板块 ({groups.length})
             </button>
             <button
               type="button"
@@ -799,7 +799,7 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
                       <thead>
                         <tr>
                           <th>项目名称 / ID</th>
-                          <th>负责人</th>
+                          <th>项目经理</th>
                           <th>状态</th>
                           <th>评分 / 结果说明</th>
                           <th>耗时 / 预计剩余</th>

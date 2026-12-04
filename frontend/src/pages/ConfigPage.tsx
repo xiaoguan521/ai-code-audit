@@ -451,7 +451,7 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
       return;
     }
     if (draft.scope === "departments" && draft.departments.length === 0) {
-      setDraftError("请至少选择一个要扫描的部门");
+      setDraftError("请至少选择一个要扫描的板块");
       return;
     }
     if (draft.scope === "selected" && draft.only.length === 0) {
@@ -547,10 +547,10 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
         <span
           key="depts"
           className="chip"
-          title={`按部门动态匹配在研项目：${depts.join("、")}`}
+          title={`按板块动态匹配在研项目：${depts.join("、")}`}
           style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
         >
-          部门：{depts.slice(0, 2).join("、")}
+          板块：{depts.slice(0, 2).join("、")}
           {depts.length > 2 ? ` 等${depts.length}个` : ""}（{cnt}项）
         </span>
       );
@@ -862,7 +862,7 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
           </div>
 
           <div className="muted" style={{ fontSize: 12 }}>
-            配置持久化保存在 <code>output/state/schedule.json</code>，支持按星期、部门或指定项目保存多条独立计划（同一天有多条计划时建议错开执行时间）；需保持 <code>web</code> 容器常驻运行。
+            配置持久化保存在 <code>output/state/schedule.json</code>，支持按星期、板块或指定项目保存多条独立计划（同一天有多条计划时建议错开执行时间）；需保持 <code>web</code> 容器常驻运行。
           </div>
         </div>
       )}
@@ -1020,7 +1020,7 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
                       className={`weekday-btn ${draft.scope === "departments" ? "active" : ""}`}
                       onClick={() => setDraft((prev) => ({ ...prev, scope: "departments" }))}
                     >
-                      按部门动态扫描 {draft.departments.length > 0 ? `(${draft.departments.length})` : ""}
+                      按板块动态扫描 {draft.departments.length > 0 ? `(${draft.departments.length})` : ""}
                     </button>
                     <button
                       type="button"
@@ -1065,7 +1065,7 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
                         })}
                       </div>
                       <div className="muted" style={{ fontSize: 12 }}>
-                        按部门动态解析：后续向所选部门新增的在研项目也会在下次定时扫描时自动纳入。
+                        按板块动态解析：后续向所选板块新增的在研项目也会在下次定时扫描时自动纳入。
                       </div>
                     </div>
                   )}
@@ -1078,7 +1078,7 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
                           onChange={(e) => setDraftDeptFilter(e.target.value)}
                           style={{ maxWidth: 180 }}
                         >
-                          <option value="">全部部门</option>
+                          <option value="">全部板块</option>
                           {departments.map((d) => (
                             <option key={d} value={d}>
                               {d}
@@ -1086,7 +1086,7 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
                           ))}
                         </select>
                         <input
-                          placeholder="搜索项目名 / ID / 负责人"
+                          placeholder="搜索项目名 / ID / 项目经理"
                           value={draftQuery}
                           onChange={(e) => setDraftQuery(e.target.value)}
                           style={{ flex: 1, minWidth: 160 }}
@@ -1228,7 +1228,7 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
             ? [
                 `执行时间：${deleteTarget.time} · ${formatWeekdaysSummary(deleteTarget.weekdays || [])}`,
                 deleteTarget.departments?.length
-                  ? `部门：${deleteTarget.departments.join("、")}`
+                  ? `板块：${deleteTarget.departments.join("、")}`
                   : deleteTarget.only?.length
                   ? `指定项目：${deleteTarget.only.length} 项`
                   : "扫描范围：全部在研项目",
@@ -1378,7 +1378,7 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
         {/* 清单筛选条 */}
         <div className="filters">
           <select value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
-            <option value="">全部部门 ({departments.length})</option>
+            <option value="">全部板块 ({departments.length})</option>
             {departments.map((d) => (
               <option key={d} value={d}>
                 {d}
@@ -1386,7 +1386,7 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
             ))}
           </select>
           <input
-            placeholder="搜索项目 ID / 名称 / 负责人 / 分支 / 技术栈"
+            placeholder="搜索项目 ID / 名称 / 项目经理 / 分支 / 技术栈"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             style={{ minWidth: 260 }}
@@ -1410,7 +1410,7 @@ export function ConfigPage({ currentUser, onScanStarted }: Props) {
               <tr>
                 <th style={{ width: 36 }}>选</th>
                 <th>项目名称 / ID</th>
-                <th>部门 / 负责人</th>
+                <th>板块 / 项目经理</th>
                 <th>分支</th>
                 <th>技术栈</th>
                 <th>状态</th>

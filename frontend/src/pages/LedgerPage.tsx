@@ -14,10 +14,12 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Trash2,
   Upload,
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import type { AuthUser, LedgerEntry, LedgerResponse } from "../types";
 
 interface Props {
@@ -38,6 +40,9 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [deleteTarget, setDeleteTarget] = useState<{ mode: "single"; item: LedgerEntry } | { mode: "batch"; ids: number[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -410,6 +415,18 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
             <ClipboardList size={15} /> 代码检查记录台账（共 {items.length} 条）
           </span>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {isAdmin && selectedIds.size > 0 && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "4px 10px", fontSize: 12, color: "var(--critical)", borderColor: "var(--critical)" }}
+                disabled={deleting}
+                onClick={() => setDeleteTarget({ mode: "batch", ids: [...selectedIds] })}
+                title="删除所选台账记录（删除后后续同步不会再次拉回）"
+              >
+                <Trash2 size={13} /> 批量删除 ({selectedIds.size})
+              </button>
+            )}
             {isAdmin && (
               <button
                 type="button"
@@ -527,7 +544,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
           </datalist>
 
           <input
-            placeholder="模糊查询问题明细 / 应用 / 代码地址 / 分支 / 负责人 / 备注…"
+            placeholder="模糊查询问题明细 / 应用 / 代码地址 / 分支 / 项目经理 / 备注…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             style={{ minWidth: 220, flex: "1 1 220px", maxWidth: 340 }}
@@ -572,28 +589,50 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
           )}
         </div>
 
-        {/* 16 列标准台账表（含应用、代码地址、分支） */}
+        {/* 18 列标准台账表（含应用、代码地址、分支、问题出现次数与日期） */}
         <div className="table-wrap">
           <table>
             <thead>
               <tr>
+                {isAdmin && (
+                  <th style={{ width: 34, textAlign: "center" }}>
+                    <input
+                      type="checkbox"
+                      aria-label="全选当前页"
+                      checked={pagedItems.length > 0 && pagedItems.every((it) => selectedIds.has(it.id))}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setSelectedIds((prev) => {
+                          const next = new Set(prev);
+                          for (const it of pagedItems) {
+                            if (checked) next.add(it.id);
+                            else next.delete(it.id);
+                          }
+                          return next;
+                        });
+                      }}
+                    />
+                  </th>
+                )}
                 <th className="num" style={{ width: 48 }}>序号</th>
                 <th style={{ minWidth: 145 }}>检查批次号</th>
                 <th style={{ minWidth: 155 }}>项目名称</th>
                 <th style={{ minWidth: 120 }}>应用</th>
                 <th style={{ minWidth: 200 }}>代码地址</th>
                 <th style={{ minWidth: 90 }}>分支</th>
-                <th style={{ minWidth: 80 }}>负责人</th>
+                <th style={{ minWidth: 80 }}>项目经理</th>
                 <th style={{ minWidth: 90 }}>质量八性</th>
                 <th style={{ minWidth: 130 }}>检查项</th>
                 <th style={{ width: 72 }}>问题等级</th>
                 <th style={{ minWidth: 260 }}>问题明细</th>
+                <th className="num" style={{ width: 96 }}>问题出现次数</th>
+                <th style={{ minWidth: 145 }}>问题出现日期</th>
                 <th style={{ width: 84 }}>是否需整改</th>
                 <th style={{ minWidth: 122 }}>整改计划完成时间</th>
                 <th style={{ width: 92 }}>是否整改完成</th>
                 <th style={{ minWidth: 118 }}>整改实际完成时间</th>
                 <th style={{ minWidth: 130 }}>备注</th>
-                <th className="sticky-action-col" style={{ width: 122 }}>操作</th>
+                <th className="sticky-action-col" style={{ width: isAdmin ? 154 : 122 }}>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -603,8 +642,28 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                   it.is_fixed !== "是" &&
                   Boolean(it.planned_due_date) &&
                   it.planned_due_date < today;
+                const occCount = it.occurrence_count ?? 0;
+                const occDates = it.occurrence_dates || it.run_date || "—";
                 return (
                   <tr key={it.id} style={{ opacity: it.need_fix === "否" ? 0.65 : 1 }}>
+                    {isAdmin && (
+                      <td style={{ textAlign: "center" }}>
+                        <input
+                          type="checkbox"
+                          aria-label={`选择台账 #${it.id}`}
+                          checked={selectedIds.has(it.id)}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setSelectedIds((prev) => {
+                              const next = new Set(prev);
+                              if (checked) next.add(it.id);
+                              else next.delete(it.id);
+                              return next;
+                            });
+                          }}
+                        />
+                      </td>
+                    )}
                     <td className="num">{pageOffset + idx + 1}</td>
                     <td>
                       <div style={{ fontSize: 12, fontWeight: 500 }}>{it.run_date}</div>
@@ -669,6 +728,21 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                         </div>
                       )}
                     </td>
+                    <td className="num" title="首次出现计为 0，后续合格周期批次重复出现时逐次 +1">
+                      <span
+                        className="chip"
+                        style={
+                          occCount > 0
+                            ? { borderColor: "var(--warning)", color: "var(--warning)", fontWeight: 600 }
+                            : undefined
+                        }
+                      >
+                        {occCount}
+                      </span>
+                    </td>
+                    <td style={{ whiteSpace: "normal", maxWidth: 185, fontSize: 12, fontVariantNumeric: "tabular-nums" }} title={occDates}>
+                      {occDates}
+                    </td>
                     <td>
                       <span className="chip">
                         <span
@@ -727,6 +801,18 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                             <CheckCircle2 size={12} />
                           </button>
                         )}
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "3px 7px", fontSize: 12, color: "var(--critical)" }}
+                            disabled={deleting}
+                            title="删除该条台账（删除后后续同步不会再次拉回）"
+                            onClick={() => setDeleteTarget({ mode: "single", item: it })}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -734,7 +820,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
               })}
               {pagedItems.length === 0 && (
                 <tr>
-                  <td colSpan={17} className="muted" style={{ textAlign: "center", padding: 28 }}>
+                  <td colSpan={isAdmin ? 20 : 19} className="muted" style={{ textAlign: "center", padding: 28 }}>
                     {loading ? "正在加载台账记录…" : "暂无符合条件的台账记录"}
                   </td>
                 </tr>
@@ -1047,6 +1133,52 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
           </div>,
           document.body
         )}
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        tone="danger"
+        title={
+          deleteTarget?.mode === "batch"
+            ? `确认批量删除 ${deleteTarget.ids.length} 条台账记录？`
+            : "确认删除该条台账记录？"
+        }
+        description={
+          deleteTarget?.mode === "batch"
+            ? "删除后将记录墓碑标记，后续自动/手动同步批次时不会再次把这些已删条目拉回台账。"
+            : `将删除「${deleteTarget?.item.app_name || deleteTarget?.item.project_name || ""} · ${deleteTarget?.item.level || ""} · ${deleteTarget?.item.title || ""}」。删除后后续同步不会再次拉回该条目。`
+        }
+        confirmLabel={deleting ? "删除中…" : "确认删除"}
+        busy={deleting}
+        onCancel={() => !deleting && setDeleteTarget(null)}
+        onConfirm={() => {
+          if (!deleteTarget) return;
+          void (async () => {
+            setDeleting(true);
+            setError(null);
+            try {
+              if (deleteTarget.mode === "single") {
+                await api.deleteLedgerEntry(deleteTarget.item.id);
+                setSelectedIds((prev) => {
+                  const next = new Set(prev);
+                  next.delete(deleteTarget.item.id);
+                  return next;
+                });
+                setNotice("已删除 1 条台账记录");
+              } else {
+                const res = await api.batchDeleteLedgerEntries(deleteTarget.ids);
+                setSelectedIds(new Set());
+                setNotice(`已批量删除 ${res.deleted} 条台账记录`);
+              }
+              setDeleteTarget(null);
+              await loadLedger();
+            } catch (err) {
+              setError(err instanceof Error ? err.message : "删除台账记录失败");
+            } finally {
+              setDeleting(false);
+            }
+          })();
+        }}
+      />
     </div>
   );
 }

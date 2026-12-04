@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import calendar
 import concurrent.futures as cf
 import csv
 import datetime as dt
@@ -278,7 +279,7 @@ def _validate_single_plan(payload: dict, existing: dict | None, idx: int) -> tup
     only = list(dict.fromkeys(str(x).strip() for x in raw_only if _is_safe_segment(str(x).strip())))
     raw_depts = payload.get("departments", cur.get("departments", []))
     if not isinstance(raw_depts, list):
-        return None, f"计划「{name}」的 departments 必须为部门名称列表"
+        return None, f"计划「{name}」的 departments 必须为板块名称列表"
     departments = list(dict.fromkeys(str(x).strip()[:80] for x in raw_depts if str(x).strip()))
     merged = dict(cur)
     merged.update({
@@ -383,7 +384,7 @@ def _resolve_plan_only_targets(plan: dict, cfg: dict) -> tuple[list[str] | None,
                 resolved.append(str(p["project_id"]))
     resolved = list(dict.fromkeys(resolved))
     if not resolved:
-        return [], f"指定部门（{'、'.join(depts)}）当前没有处于在研状态的项目"
+        return [], f"指定板块（{'、'.join(depts)}）当前没有处于在研状态的项目"
     return resolved, None
 
 
@@ -1164,6 +1165,744 @@ def _refresh_projects_metrics(output_dir: Path, settings_path: Path | None,
             )
             updated += 1
     return {"scanned": scanned, "updated": updated, "missing_repo": missing_repo}
+
+
+def _parse_code_change_period(report_type: str, period: str | None) -> tuple[str, dt.date, dt.date]:
+    """解析周报（YYYY-Www）或月报（YYYY-MM）统计周期，返回 (规范化周期字符串, 开始日期, 结束日期)。"""
+    today = dt.date.today()
+    raw = (period or "").strip()
+    if report_type == "weekly":
+        if raw:
+            m = re.fullmatch(r"(\d{4})-W(\d{1,2})", raw, flags=re.IGNORECASE)
+            if not m:
+                raise ValueError("周报周期格式应为 YYYY-Www（例如 2026-W49）")
+            year, week = int(m.group(1)), int(m.group(2))
+            try:
+                start = dt.date.fromisocalendar(year, week, 1)
+                end = dt.date.fromisocalendar(year, week, 7)
+            except ValueError as exc:
+                raise ValueError(f"无效的周报周期：{raw}") from exc
+            return f"{year:04d}-W{week:02d}", start, end
+        iso = today.isocalendar()
+        start = dt.date.fromisocalendar(iso.year, iso.week, 1)
+        end = dt.date.fromisocalendar(iso.year, iso.week, 7)
+        return f"{iso.year:04d}-W{iso.week:02d}", start, end
+
+    if report_type == "monthly":
+        if raw:
+            m = re.fullmatch(r"(\d{4})-(\d{1,2})", raw)
+            if not m:
+                raise ValueError("月报周期格式应为 YYYY-MM（例如 2026-12）")
+            year, month = int(m.group(1)), int(m.group(2))
+            if not (1 <= month <= 12):
+                raise ValueError(f"无效的月份：{raw}")
+        else:
+            year, month = today.year, today.month
+        last_day = calendar.monthrange(year, month)[1]
+        start = dt.date(year, month, 1)
+        end = dt.date(year, month, last_day)
+        return f"{year:04d}-{month:02d}", start, end
+
+    raise ValueError("报告类型仅支持 weekly 或 monthly")
+
+
+def _fmt_int_loc(v: int) -> str:
+    return f"{int(v):,}"
+
+
+def _esc_md_cell(text: str) -> str:
+    return str(text or "").replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip() or "—"
+
+
+def _aggregate_code_change_rows(
+    items: list[dict],
+    key_fn,
+    *,
+    multi_key: bool = False,
+) -> list[dict]:
+    buckets: dict[str, dict] = {}
+    for it in items:
+        keys = key_fn(it) if multi_key else [key_fn(it)]
+        for k in keys:
+            name = str(k or "").strip() or "未分组"
+            b = buckets.get(name)
+            if b is None:
+                b = {
+                    "name": name,
+                    "opening_loc": 0,
+                    "added_lines": 0,
+                    "deleted_lines": 0,
+                    "closing_loc": 0,
+                    "app_count": 0,
+                }
+                buckets[name] = b
+            b["opening_loc"] += int(it["opening_loc"])
+            b["added_lines"] += int(it["added_lines"])
+            b["deleted_lines"] += int(it["deleted_lines"])
+            b["closing_loc"] += int(it["closing_loc"])
+            b["app_count"] += 1
+    rows = list(buckets.values())
+    rows.sort(
+        key=lambda r: (
+            -(r["added_lines"] + r["deleted_lines"]),
+            -r["closing_loc"],
+            r["name"],
+        )
+    )
+    return rows
+
+
+def _render_code_change_md_table(dim_label: str, rows: list[dict], *, totals: dict | None = None) -> list[str]:
+    lines = [
+        f"| {dim_label} | 期初代码量 | 新增代码量 | 删除代码量 | 期末代码量 |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    if not rows:
+        lines.append("| 暂无数据 | 0 | 0 | 0 | 0 |")
+        return lines
+    for r in rows:
+        lines.append(
+            f"| {_esc_md_cell(r['name'])} | {_fmt_int_loc(r['opening_loc'])} | "
+            f"{_fmt_int_loc(r['added_lines'])} | {_fmt_int_loc(r['deleted_lines'])} | "
+            f"{_fmt_int_loc(r['closing_loc'])} |"
+        )
+    if totals is not None:
+        lines.append(
+            f"| **合计** | **{_fmt_int_loc(totals['opening_loc'])}** | "
+            f"**{_fmt_int_loc(totals['added_lines'])}** | **{_fmt_int_loc(totals['deleted_lines'])}** | "
+            f"**{_fmt_int_loc(totals['closing_loc'])}** |"
+        )
+    return lines
+
+
+def _build_code_change_report(
+    output_dir: Path,
+    settings_path: Path | None,
+    db: platform_db.PlatformDB,
+    user: dict | None,
+    *,
+    report_type: str,
+    period: str | None = None,
+) -> dict:
+    """生成周代码变更报告（项目维度）或月代码变更报告（板块/项目名称/应用/项目经理四维度）。"""
+    norm_type = (report_type or "weekly").strip().lower()
+    norm_period, start_date, end_date = _parse_code_change_period(norm_type, period)
+    start_str = start_date.isoformat()
+    end_str = end_date.isoformat()
+    today = dt.date.today()
+
+    settings = (_read_json(settings_path) if settings_path else None) or {}
+    workdir = _resolve_workdir(output_dir, settings if isinstance(settings, dict) else {})
+
+    all_projects = db.list_projects()
+    visible = [
+        p for p in all_projects
+        if user is None or platform_db.user_can_access_project(user, p)
+    ]
+
+    since_ts = f"{start_str} 00:00:00"
+    until_ts = f"{end_str} 23:59:59"
+    need_after_rollback = end_date < today
+    is_recent_week = norm_type == "weekly" and end_date >= (today - dt.timedelta(days=7))
+
+    def _compute_one(p: dict) -> dict:
+        pid = str(p.get("project_id") or "")
+        pname = str(p.get("project_name") or pid).strip()
+        dept = str(p.get("department") or "").strip() or "未分组"
+        owner = str(p.get("owner") or "").strip()
+        git_url = str(p.get("git_url") or "")
+        proj_group = platform_db.extract_project_group(pname) or "未归属"
+        app_short = platform_db.derive_app_name(pname, git_url, pid) or pname
+        repo_dir = workdir / pid / "repo"
+
+        current_loc = p.get("loc_total")
+        if current_loc is None and repo_dir.is_dir():
+            cloc_cand = workdir / pid / "context" / "prescan" / "cloc.json"
+            m = platform_db.collect_repo_metrics(repo_dir, cloc_cand if cloc_cand.is_file() else None)
+            current_loc = m.get("loc_total")
+        cur_loc_int = max(0, int(current_loc or 0))
+
+        period_churn = platform_db.collect_git_churn_range(repo_dir, since=since_ts, until=until_ts)
+        if period_churn is not None:
+            added = int(period_churn["added"])
+            deleted = int(period_churn["deleted"])
+            commits = int(period_churn["commits"])
+            after_net = 0
+            if need_after_rollback:
+                after_churn = platform_db.collect_git_churn_range(repo_dir, since=until_ts)
+                if after_churn is not None:
+                    after_net = int(after_churn["added"]) - int(after_churn["deleted"])
+            closing_loc = max(0, cur_loc_int - after_net)
+            opening_loc = max(0, closing_loc - (added - deleted))
+            source = "git"
+        elif is_recent_week and (
+            p.get("weekly_added_lines") is not None or p.get("weekly_deleted_lines") is not None
+        ):
+            added = max(0, int(p.get("weekly_added_lines") or 0))
+            deleted = max(0, int(p.get("weekly_deleted_lines") or 0))
+            commits = max(0, int(p.get("weekly_commits") or 0))
+            closing_loc = cur_loc_int
+            opening_loc = max(0, closing_loc - (added - deleted))
+            source = "cached_weekly"
+        else:
+            added = 0
+            deleted = 0
+            commits = 0
+            closing_loc = cur_loc_int
+            opening_loc = cur_loc_int
+            source = "snapshot"
+
+        return {
+            "project_id": pid,
+            "project_name": pname,
+            "project_group": proj_group,
+            "app_short": app_short,
+            "department": dept,
+            "owner": owner,
+            "opening_loc": opening_loc,
+            "added_lines": added,
+            "deleted_lines": deleted,
+            "closing_loc": closing_loc,
+            "commits": commits,
+            "source": source,
+        }
+
+    items: list[dict] = []
+    if visible:
+        with cf.ThreadPoolExecutor(max_workers=min(8, len(visible))) as pool:
+            items = list(pool.map(_compute_one, visible))
+
+    # 若不同项目下存在同名短应用名，则展示完整 `项目名 / 应用名` 以避免混淆
+    short_counts: dict[str, int] = {}
+    for it in items:
+        short_counts[it["app_short"]] = short_counts.get(it["app_short"], 0) + 1
+    for it in items:
+        it["app_label"] = it["project_name"] if short_counts.get(it["app_short"], 0) > 1 else it["app_short"]
+
+    totals = {
+        "opening_loc": sum(it["opening_loc"] for it in items),
+        "added_lines": sum(it["added_lines"] for it in items),
+        "deleted_lines": sum(it["deleted_lines"] for it in items),
+        "closing_loc": sum(it["closing_loc"] for it in items),
+        "commits": sum(it["commits"] for it in items),
+    }
+    totals["net_change"] = totals["added_lines"] - totals["deleted_lines"]
+    git_count = sum(1 for it in items if it["source"] == "git")
+    cached_count = sum(1 for it in items if it["source"] == "cached_weekly")
+    snapshot_count = sum(1 for it in items if it["source"] == "snapshot")
+    generated_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    by_project = _aggregate_code_change_rows(items, lambda it: it["project_group"])
+
+    sections: list[dict] = []
+    md_lines: list[str] = []
+
+    if norm_type == "weekly":
+        title = f"周代码变更报告（{norm_period}）"
+        sections = [{"key": "project", "title": "项目维度", "dim_label": "项目名称", "rows": by_project}]
+        md_lines.extend([
+            f"# {title}",
+            "",
+            "## 报告概览",
+            "",
+            "| 统计指标 | 数值 |",
+            "|---|---|",
+            f"| 统计周期 | {start_str} ~ {end_str}（{norm_period}） |",
+            f"| 报告生成时间 | {generated_at} |",
+            f"| 覆盖范围 | {len(by_project)} 个项目（共 {len(items)} 个应用） |",
+            f"| 期初总代码量 | {_fmt_int_loc(totals['opening_loc'])} 行 |",
+            f"| 本周新增代码量 | +{_fmt_int_loc(totals['added_lines'])} 行 |",
+            f"| 本周删除代码量 | -{_fmt_int_loc(totals['deleted_lines'])} 行 |",
+            f"| 本周净变更 | {'+' if totals['net_change'] >= 0 else ''}{_fmt_int_loc(totals['net_change'])} 行 |",
+            f"| 期末总代码量 | {_fmt_int_loc(totals['closing_loc'])} 行 |",
+            "",
+            "## 一、按项目维度统计",
+            "",
+            *_render_code_change_md_table("项目名称", by_project, totals=totals),
+            "",
+        ])
+    else:
+        title = f"月代码变更报告（{norm_period}）"
+        by_dept = _aggregate_code_change_rows(items, lambda it: it["department"])
+        by_app = _aggregate_code_change_rows(items, lambda it: it["app_label"])
+        by_owner = _aggregate_code_change_rows(
+            items,
+            lambda it: platform_db.split_owners(it["owner"]) or ["未指定"],
+            multi_key=True,
+        )
+        owner_totals = {
+            "opening_loc": sum(r["opening_loc"] for r in by_owner),
+            "added_lines": sum(r["added_lines"] for r in by_owner),
+            "deleted_lines": sum(r["deleted_lines"] for r in by_owner),
+            "closing_loc": sum(r["closing_loc"] for r in by_owner),
+        }
+        has_multi_owner = any(len(platform_db.split_owners(it["owner"])) > 1 for it in items)
+        sections = [
+            {"key": "department", "title": "板块维度", "dim_label": "板块", "rows": by_dept},
+            {"key": "project", "title": "项目名称维度", "dim_label": "项目名称", "rows": by_project},
+            {"key": "app", "title": "应用维度", "dim_label": "应用", "rows": by_app},
+            {"key": "owner", "title": "项目经理维度", "dim_label": "项目经理", "rows": by_owner},
+        ]
+        md_lines.extend([
+            f"# {title}",
+            "",
+            "## 报告概览",
+            "",
+            "| 统计指标 | 数值 |",
+            "|---|---|",
+            f"| 统计周期 | {start_str} ~ {end_str}（{norm_period}） |",
+            f"| 报告生成时间 | {generated_at} |",
+            f"| 覆盖范围 | {len(by_dept)} 个板块 · {len(by_project)} 个项目 · {len(by_app)} 个应用 · {len(by_owner)} 位项目经理 |",
+            f"| 期初总代码量 | {_fmt_int_loc(totals['opening_loc'])} 行 |",
+            f"| 本月新增代码量 | +{_fmt_int_loc(totals['added_lines'])} 行 |",
+            f"| 本月删除代码量 | -{_fmt_int_loc(totals['deleted_lines'])} 行 |",
+            f"| 本月净变更 | {'+' if totals['net_change'] >= 0 else ''}{_fmt_int_loc(totals['net_change'])} 行 |",
+            f"| 期末总代码量 | {_fmt_int_loc(totals['closing_loc'])} 行 |",
+            "",
+            "## 一、按板块维度统计",
+            "",
+            *_render_code_change_md_table("板块", by_dept, totals=totals),
+            "",
+            "## 二、按项目名称维度统计",
+            "",
+            *_render_code_change_md_table("项目名称", by_project, totals=totals),
+            "",
+            "## 三、按应用维度统计",
+            "",
+            *_render_code_change_md_table("应用", by_app, totals=totals),
+            "",
+            "## 四、按项目经理维度统计",
+            "",
+            *_render_code_change_md_table("项目经理", by_owner, totals=owner_totals),
+            "",
+        ])
+        if has_multi_owner:
+            md_lines.append("> 注：多人共管的应用会分别计入对应项目经理名下，因此「项目经理」维度合计可能高于全量去重总计。")
+            md_lines.append("")
+
+    md_lines.extend([
+        "## 口径说明",
+        "",
+        "- **新增代码量 / 删除代码量**：基于各应用本地 Git 仓库在统计周期内的非合并提交（`git log --no-merges --numstat`）统计，自动跳过二进制文件、依赖锁文件及压缩产物。",
+        "- **期末代码量 / 期初代码量**：基于当前有效代码量（LOC）结合周期后及周期内净变更倒推还原，满足 `期初代码量 + 新增代码量 - 删除代码量 ≈ 期末代码量`（下限为 0）。",
+        f"- **数据采集覆盖**：共统计 {len(items)} 个应用，其中 {git_count} 个直接读取本地 Git 提交历史"
+        + (f"、{cached_count} 个使用最近周缓存指标" if cached_count else "")
+        + (f"、{snapshot_count} 个尚未拉取本地仓库（变更计为 0，仅展示当前代码量快照）" if snapshot_count else "")
+        + "。",
+    ])
+
+    return {
+        "report_type": norm_type,
+        "period": norm_period,
+        "start_date": start_str,
+        "end_date": end_str,
+        "title": title,
+        "generated_at": generated_at,
+        "summary": {
+            "app_count": len(items),
+            "project_count": len(by_project),
+            "git_count": git_count,
+            "cached_count": cached_count,
+            "snapshot_count": snapshot_count,
+            **totals,
+        },
+        "sections": sections,
+        "markdown": "\n".join(md_lines),
+    }
+
+
+def _fmt_wow_delta_int(cur: int | None, prev: int | None, *, inline: bool = False) -> str:
+    if cur is None or prev is None:
+        return "" if inline else "—"
+    diff = int(cur) - int(prev)
+    if diff > 0:
+        return f" ↑{diff}" if inline else f"↑{diff}"
+    if diff < 0:
+        return f" ↓{abs(diff)}" if inline else f"↓{abs(diff)}"
+    return "" if inline else "持平"
+
+
+def _fmt_wow_delta_float(cur: float | None, prev: float | None, digits: int = 2, *, inline: bool = False) -> str:
+    if cur is None or prev is None:
+        return "" if inline else "—"
+    diff = round(float(cur) - float(prev), digits)
+    if diff > 0:
+        s = f"↑{diff:.{digits}f}"
+        return f" {s}" if inline else s
+    if diff < 0:
+        s = f"↓{abs(diff):.{digits}f}"
+        return f" {s}" if inline else s
+    return "" if inline else "持平"
+
+
+def _collect_week_analyses(
+    output_dir: Path,
+    checklist: dict,
+    catalog: dict[str, dict],
+    start_str: str,
+    end_str: str,
+    *,
+    allowed_pids: set[str] | None = None,
+) -> dict:
+    """跨批次收集指定自然周（start_str..end_str）内每个应用的最新成功扫描报告并解析八性指标。"""
+    import adapters.summary as summary_adapter
+
+    runs = _discover_runs(output_dir)
+    latest_by_pid: dict[str, dict] = {}
+    batch_tags: list[str] = []
+
+    for r in runs:
+        d_str = str(r.get("date") or "")
+        rid = str(r.get("run_id") or "")
+        if not d_str or not rid:
+            continue
+        if d_str < start_str or d_str > end_str:
+            continue
+        run_data = _read_json(_resolve_run_file(output_dir, d_str, rid))
+        if not isinstance(run_data, dict):
+            continue
+        rep_dir = _resolve_report_dir(output_dir, d_str, rid)
+        hit_any = False
+        for rec in run_data.get("projects") or []:
+            if rec.get("status") != "ok":
+                continue
+            pid = str(rec.get("project_id") or "")
+            if not pid:
+                continue
+            if allowed_pids is not None and pid not in allowed_pids:
+                continue
+            hit_any = True
+            if pid in latest_by_pid:
+                continue
+            meta = catalog.get(pid, {})
+            rec_copy = dict(rec)
+            if meta.get("project_name"):
+                rec_copy["project_name"] = meta["project_name"]
+            if meta.get("department"):
+                rec_copy["department"] = meta["department"]
+            if meta.get("owner"):
+                rec_copy["owner"] = meta["owner"]
+            if not rec_copy.get("report_path"):
+                cand = rep_dir / f"{pid}.md"
+                if cand.is_file():
+                    rec_copy["report_path"] = str(cand)
+            analysis = summary_adapter._analyze_ok_report(rec_copy, checklist)
+            if sum(analysis["level_counts"].values()) == 0:
+                rs = rec_copy.get("report_scores") or {}
+                fb_counts = rs.get("counts") or rs.get("issue_counts") or {}
+                if isinstance(fb_counts, dict):
+                    for lv in ("P0", "P1", "P2", "P3"):
+                        if fb_counts.get(lv) is not None:
+                            analysis["level_counts"][lv] = int(fb_counts.get(lv) or 0)
+            analysis["project_name"] = str(rec_copy.get("project_name") or pid)
+            analysis["project_group"] = platform_db.extract_project_group(analysis["project_name"]) or "未归属"
+            analysis["app_name"] = platform_db.derive_app_name(
+                analysis["project_name"], str(meta.get("git_url") or rec_copy.get("git_url") or ""), pid
+            )
+            analysis["owner"] = str(rec_copy.get("owner") or "").strip() or "未指定"
+            analysis["scan_date"] = d_str
+            analysis["run_id"] = rid
+            latest_by_pid[pid] = analysis
+        if hit_any:
+            batch_tags.append(f"{d_str}/{rid}")
+
+    analyses = list(latest_by_pid.values())
+    totals = [a["total"] for a in analyses if a["total"] is not None]
+    secs = [a["security_score"] for a in analyses if a["security_score"] is not None]
+    avg_total = (sum(totals) / len(totals)) if totals else None
+    avg_sec = (sum(secs) / len(secs)) if secs else None
+    high_risk = sum(1 for x in totals if x < 5.0)
+    med_risk = sum(1 for x in totals if 5.0 <= x < 7.0)
+    good_cnt = sum(1 for x in totals if x >= 7.0)
+    lv_totals = {lv: sum(a["level_counts"][lv] for a in analyses) for lv in ("P0", "P1", "P2", "P3")}
+    all_issues = sum(lv_totals.values())
+
+    dim_stats: dict[str, dict] = {}
+    for d in checklist["dimensions"]:
+        did = str(d["id"])
+        vals = [a["dim_scores"][did] for a in analyses if a["dim_scores"].get(did) is not None]
+        dim_stats[did] = {
+            "id": did,
+            "name": d["name"],
+            "avg": (sum(vals) / len(vals)) if vals else None,
+            "sample": len(vals),
+            "low": sum(1 for v in vals if v < 5.0),
+            "zero": sum(1 for v in vals if v == 0.0),
+        }
+
+    def _agg_bucket(key_fn) -> dict[str, dict]:
+        buckets: dict[str, list[dict]] = {}
+        for a in analyses:
+            buckets.setdefault(key_fn(a), []).append(a)
+        out: dict[str, dict] = {}
+        for k, grp in buckets.items():
+            t_vals = [x["total"] for x in grp if x["total"] is not None]
+            s_vals = [x["security_score"] for x in grp if x["security_score"] is not None]
+            lvs = {lv: sum(x["level_counts"][lv] for x in grp) for lv in ("P0", "P1", "P2", "P3")}
+            depts = sorted({x["department"] for x in grp if x.get("department")})
+            out[k] = {
+                "name": k,
+                "departments": "、".join(depts) or "未分组",
+                "count": len(grp),
+                "avg": (sum(t_vals) / len(t_vals)) if t_vals else None,
+                "avg_sec": (sum(s_vals) / len(s_vals)) if s_vals else None,
+                "lv": lvs,
+                "issues_total": sum(lvs.values()),
+                "high_risk": sum(1 for x in t_vals if x < 5.0),
+                "hr_pct": round(sum(1 for x in t_vals if x < 5.0) * 100 / len(t_vals)) if t_vals else 0,
+            }
+        return out
+
+    return {
+        "analyses": analyses,
+        "by_pid": latest_by_pid,
+        "batch_tags": batch_tags,
+        "batch_count": len(batch_tags),
+        "app_count": len(analyses),
+        "dept_count": len({a["department"] for a in analyses}),
+        "project_count": len({a["project_group"] for a in analyses}),
+        "avg_total": avg_total,
+        "avg_sec": avg_sec,
+        "high_risk": high_risk,
+        "med_risk": med_risk,
+        "good_cnt": good_cnt,
+        "scored_count": len(totals),
+        "lv_totals": lv_totals,
+        "all_issues": all_issues,
+        "dim_stats": dim_stats,
+        "by_dept": _agg_bucket(lambda a: a["department"] or "未分组"),
+        "by_project": _agg_bucket(lambda a: a["project_group"] or "未归属"),
+    }
+
+
+def _build_weekly_cross_batch_summary(
+    output_dir: Path,
+    checklist: dict,
+    projects_csv: Path | None,
+    db: platform_db.PlatformDB | None,
+    *,
+    week: str | None = None,
+    allowed_pids: set[str] | None = None,
+) -> dict:
+    """生成跨批次每周汇总报告（含与上周逐项指标的 ↑/↓ 环比对比）。"""
+    import adapters.summary as summary_adapter
+
+    norm_week, start_date, end_date = _parse_code_change_period("weekly", week)
+    prev_start = start_date - dt.timedelta(days=7)
+    prev_end = end_date - dt.timedelta(days=7)
+    prev_iso = prev_start.isocalendar()
+    prev_week = f"{prev_iso.year:04d}-W{prev_iso.week:02d}"
+
+    start_str, end_str = start_date.isoformat(), end_date.isoformat()
+    prev_start_str, prev_end_str = prev_start.isoformat(), prev_end.isoformat()
+
+    catalog = {p["project_id"]: p for p in _load_catalog(projects_csv, db=db)}
+    cur = _collect_week_analyses(output_dir, checklist, catalog, start_str, end_str, allowed_pids=allowed_pids)
+    prev = _collect_week_analyses(output_dir, checklist, catalog, prev_start_str, prev_end_str, allowed_pids=allowed_pids)
+    has_prev = prev["app_count"] > 0
+
+    def pct(part: int, whole: int) -> str:
+        return f"{round(part * 100 / whole)}%" if whole > 0 else "0%"
+
+    def pct1(part: int, whole: int) -> str:
+        return f"{part * 100 / whole:.1f}%" if whole > 0 else "0.0%"
+
+    def fscore(v: float | None, digits: int = 2) -> str:
+        return f"{v:.{digits}f}" if v is not None else "—"
+
+    title = f"跨批次每周质量汇总报告（{norm_week}）"
+    generated_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    md: list[str] = [
+        f"# {title}",
+        "",
+        f"> **统计周期**：本周 `{start_str} ~ {end_str}`（{norm_week}，覆盖 {cur['batch_count']} 个批次、{cur['app_count']} 个应用）"
+        f" · 对比上周 `{prev_start_str} ~ {prev_end_str}`（{prev_week}，覆盖 {prev['batch_count']} 个批次、{prev['app_count']} 个应用） · 生成时间：{generated_at}",
+        "",
+    ]
+
+    if cur["app_count"] == 0:
+        md.extend([
+            "## 暂无本周扫描数据",
+            "",
+            f"在 `{start_str} ~ {end_str}`（{norm_week}）内未找到已完成的成功扫描批次，请切换其他周次查看。",
+        ])
+        return {
+            "type": "weekly_summary",
+            "week": norm_week,
+            "start_date": start_str,
+            "end_date": end_str,
+            "prev_week": prev_week,
+            "prev_start_date": prev_start_str,
+            "prev_end_date": prev_end_str,
+            "title": title,
+            "batch_count": 0,
+            "prev_batch_count": prev["batch_count"],
+            "app_count": 0,
+            "prev_app_count": prev["app_count"],
+            "markdown": "\n".join(md),
+        }
+
+    # ---------- 一、总体概览（本周 vs 上周） ----------
+    prev_scope_str = f"{prev['dept_count']} 板块 / {prev['project_count']} 项目" if has_prev else "—"
+    prev_hr_str = f"{prev['high_risk']} 份" if has_prev else "—"
+    prev_mr_str = f"{prev['med_risk']} 份" if has_prev else "—"
+    prev_good_str = f"{prev['good_cnt']} 份" if has_prev else "—"
+    prev_issues_str = f"{prev['all_issues']} 项" if has_prev else "—"
+    md.extend([
+        "## 一、总体概览（本周 vs 上周）",
+        "",
+        "### 1.1 核心质量指标环比",
+        "",
+        "| 指标 | 本周数值 | 上周数值 | 较上周变化 |",
+        "|---|---:|---:|:---:|",
+        f"| 覆盖批次数 | {cur['batch_count']} 批 | {prev['batch_count'] if has_prev else '—'} | {_fmt_wow_delta_int(cur['batch_count'], prev['batch_count'] if has_prev else None)} |",
+        f"| 覆盖应用数（去重） | {cur['app_count']} 个 | {prev['app_count'] if has_prev else '—'} | {_fmt_wow_delta_int(cur['app_count'], prev['app_count'] if has_prev else None)} |",
+        f"| 覆盖板块 / 项目 | {cur['dept_count']} 板块 / {cur['project_count']} 项目 | {prev_scope_str} | 板块 {_fmt_wow_delta_int(cur['dept_count'], prev['dept_count'] if has_prev else None)} · 项目 {_fmt_wow_delta_int(cur['project_count'], prev['project_count'] if has_prev else None)} |",
+        f"| 平均总评分 | {fscore(cur['avg_total'])} / 10 | {fscore(prev['avg_total']) if has_prev else '—'} | {_fmt_wow_delta_float(cur['avg_total'], prev['avg_total'] if has_prev else None, 2)} |",
+        f"| 平均安全评分 | {fscore(cur['avg_sec'])} / 10 | {fscore(prev['avg_sec']) if has_prev else '—'} | {_fmt_wow_delta_float(cur['avg_sec'], prev['avg_sec'] if has_prev else None, 2)} |",
+        f"| 高风险（<5.0） | {cur['high_risk']} 份（{pct(cur['high_risk'], cur['scored_count'])}） | {prev_hr_str} | {_fmt_wow_delta_int(cur['high_risk'], prev['high_risk'] if has_prev else None)} |",
+        f"| 存在明显风险（5.0–6.9） | {cur['med_risk']} 份（{pct(cur['med_risk'], cur['scored_count'])}） | {prev_mr_str} | {_fmt_wow_delta_int(cur['med_risk'], prev['med_risk'] if has_prev else None)} |",
+        f"| 良好（≥7.0） | {cur['good_cnt']} 份（{pct(cur['good_cnt'], cur['scored_count'])}） | {prev_good_str} | {_fmt_wow_delta_int(cur['good_cnt'], prev['good_cnt'] if has_prev else None)} |",
+        f"| 风险问题总数 | {cur['all_issues']} 项 | {prev_issues_str} | {_fmt_wow_delta_int(cur['all_issues'], prev['all_issues'] if has_prev else None)} |",
+        "",
+        "### 1.2 风险问题等级分布（环比）",
+        "",
+        "| 等级 | 本周数量 | 上周数量 | 较上周变化 | 本周占比 | 处置建议 |",
+        "|---|---:|---:|:---:|---:|---|",
+    ])
+    for lv, lv_label, advice in summary_adapter.LEVEL_META:
+        c_v = cur["lv_totals"][lv]
+        p_v = prev["lv_totals"][lv] if has_prev else None
+        md.append(
+            f"| {lv_label} | {c_v} | {p_v if p_v is not None else '—'} | {_fmt_wow_delta_int(c_v, p_v)} | "
+            f"{pct1(c_v, cur['all_issues'])} | {advice} |"
+        )
+    md.append(
+        f"| **合计** | **{cur['all_issues']}** | **{prev['all_issues'] if has_prev else '—'}** | "
+        f"**{_fmt_wow_delta_int(cur['all_issues'], prev['all_issues'] if has_prev else None)}** | 100% | — |"
+    )
+
+    # 1.3 八维横向评分（环比）
+    cur_dims_list = list(cur["dim_stats"].values())
+    ranked_ids = [
+        ds["id"]
+        for ds in sorted(cur_dims_list, key=lambda x: (x["avg"] is None, x["avg"] if x["avg"] is not None else 99.0))
+    ]
+    rank_map = {did: idx for idx, did in enumerate(ranked_ids, 1)}
+    md.extend([
+        "",
+        "### 1.3 八个质量维度横向评分（环比）",
+        "",
+        "| 维度 | 本周均分 | 上周均分 | 较上周变化 | 排名 | 低分(<5)/样本 | 0分 |",
+        "|---|---:|---:|:---:|:---:|:---:|---:|",
+    ])
+    for d in checklist["dimensions"]:
+        did = str(d["id"])
+        cds = cur["dim_stats"][did]
+        pds = prev["dim_stats"][did] if has_prev else None
+        rank_str = f"{rank_map[did]}/8" if cds["avg"] is not None else "—"
+        low_delta = _fmt_wow_delta_int(cds["low"], pds["low"] if pds else None, inline=True)
+        zero_delta = _fmt_wow_delta_int(cds["zero"], pds["zero"] if pds else None, inline=True)
+        md.append(
+            f"| {cds['name']} | {fscore(cds['avg'])} | {fscore(pds['avg']) if pds else '—'} | "
+            f"{_fmt_wow_delta_float(cds['avg'], pds['avg'] if pds else None, 2)} | {rank_str} | "
+            f"{cds['low']}/{cds['sample']}{low_delta} | {cds['zero']}{zero_delta} |"
+        )
+
+    # ---------- 二、板块维度汇总（环比） ----------
+    md.extend([
+        "",
+        "## 二、板块维度汇总（较上周变化）",
+        "",
+        "| 板块 | 应用数 | 平均总分 | 平均安全分 | P0 | P1 | P2 | P3 | 问题合计 | 高风险占比 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for dr in sorted(cur["by_dept"].values(), key=lambda x: (-x["count"], x["name"])):
+        pr = prev["by_dept"].get(dr["name"]) if has_prev else None
+        md.append(
+            f"| {_esc_md_cell(dr['name'])} "
+            f"| {dr['count']}{_fmt_wow_delta_int(dr['count'], pr['count'] if pr else None, inline=True)} "
+            f"| {fscore(dr['avg'])}{_fmt_wow_delta_float(dr['avg'], pr['avg'] if pr else None, 2, inline=True)} "
+            f"| {fscore(dr['avg_sec'])}{_fmt_wow_delta_float(dr['avg_sec'], pr['avg_sec'] if pr else None, 2, inline=True)} "
+            f"| {dr['lv']['P0']}{_fmt_wow_delta_int(dr['lv']['P0'], pr['lv']['P0'] if pr else None, inline=True)} "
+            f"| {dr['lv']['P1']}{_fmt_wow_delta_int(dr['lv']['P1'], pr['lv']['P1'] if pr else None, inline=True)} "
+            f"| {dr['lv']['P2']}{_fmt_wow_delta_int(dr['lv']['P2'], pr['lv']['P2'] if pr else None, inline=True)} "
+            f"| {dr['lv']['P3']}{_fmt_wow_delta_int(dr['lv']['P3'], pr['lv']['P3'] if pr else None, inline=True)} "
+            f"| {dr['issues_total']}{_fmt_wow_delta_int(dr['issues_total'], pr['issues_total'] if pr else None, inline=True)} "
+            f"| {dr['hr_pct']}%{_fmt_wow_delta_int(dr['hr_pct'], pr['hr_pct'] if pr else None, inline=True)} |"
+        )
+
+    # ---------- 三、项目维度汇总（环比） ----------
+    md.extend([
+        "",
+        "## 三、项目维度汇总（较上周变化）",
+        "",
+        "| 项目名称 | 所属板块 | 应用数 | 平均总分 | P0 | P1 | P2 | P3 | 问题合计 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for prj in sorted(cur["by_project"].values(), key=lambda x: (x["avg"] is None, x["avg"] if x["avg"] is not None else 99.0, x["name"])):
+        p_prj = prev["by_project"].get(prj["name"]) if has_prev else None
+        md.append(
+            f"| {_esc_md_cell(prj['name'])} | {_esc_md_cell(prj['departments'])} "
+            f"| {prj['count']}{_fmt_wow_delta_int(prj['count'], p_prj['count'] if p_prj else None, inline=True)} "
+            f"| {fscore(prj['avg'])}{_fmt_wow_delta_float(prj['avg'], p_prj['avg'] if p_prj else None, 2, inline=True)} "
+            f"| {prj['lv']['P0']}{_fmt_wow_delta_int(prj['lv']['P0'], p_prj['lv']['P0'] if p_prj else None, inline=True)} "
+            f"| {prj['lv']['P1']}{_fmt_wow_delta_int(prj['lv']['P1'], p_prj['lv']['P1'] if p_prj else None, inline=True)} "
+            f"| {prj['lv']['P2']}{_fmt_wow_delta_int(prj['lv']['P2'], p_prj['lv']['P2'] if p_prj else None, inline=True)} "
+            f"| {prj['lv']['P3']}{_fmt_wow_delta_int(prj['lv']['P3'], p_prj['lv']['P3'] if p_prj else None, inline=True)} "
+            f"| {prj['issues_total']}{_fmt_wow_delta_int(prj['issues_total'], p_prj['issues_total'] if p_prj else None, inline=True)} |"
+        )
+
+    # ---------- 四、应用明细对比（环比） ----------
+    md.extend([
+        "",
+        "## 四、应用质量明细对比（较上周变化）",
+        "",
+        "| 应用 | 项目 | 板块 | 项目经理 | 总评分 | 安全评分 | P0 | P1 | P2 | P3 | 本周最新批次 |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---|",
+    ])
+    sorted_apps = sorted(
+        cur["analyses"],
+        key=lambda a: (a["total"] is None, a["total"] if a["total"] is not None else 99.0, a["project_name"]),
+    )
+    for a in sorted_apps:
+        pa = prev["by_pid"].get(a["project_id"]) if has_prev else None
+        md.append(
+            f"| {_esc_md_cell(a['app_name'])} | {_esc_md_cell(a['project_group'])} "
+            f"| {_esc_md_cell(a['department'])} | {_esc_md_cell(a['owner'])} "
+            f"| {fscore(a['total'], 1)}{_fmt_wow_delta_float(a['total'], pa['total'] if pa else None, 1, inline=True)} "
+            f"| {fscore(a['security_score'], 1)}{_fmt_wow_delta_float(a['security_score'], pa['security_score'] if pa else None, 1, inline=True)} "
+            f"| {a['level_counts']['P0']}{_fmt_wow_delta_int(a['level_counts']['P0'], pa['level_counts']['P0'] if pa else None, inline=True)} "
+            f"| {a['level_counts']['P1']}{_fmt_wow_delta_int(a['level_counts']['P1'], pa['level_counts']['P1'] if pa else None, inline=True)} "
+            f"| {a['level_counts']['P2']}{_fmt_wow_delta_int(a['level_counts']['P2'], pa['level_counts']['P2'] if pa else None, inline=True)} "
+            f"| {a['level_counts']['P3']}{_fmt_wow_delta_int(a['level_counts']['P3'], pa['level_counts']['P3'] if pa else None, inline=True)} "
+            f"| {a['scan_date']} / {a['run_id']} |"
+        )
+
+    md.extend([
+        "",
+        "## 五、口径说明",
+        "",
+        f"- **跨批次去重规则**：汇总本周（`{start_str} ~ {end_str}`）内所有成功扫描批次（共 {cur['batch_count']} 批），同一应用若本周多次扫描，取最新一次成功报告。",
+        f"- **环比对比规则**：与上周（`{prev_start_str} ~ {prev_end_str}`，共 {prev['batch_count']} 批）同口径数据逐项对比，`↑数字` 表示较上周上升，`↓数字` 表示较上周下降，无箭头或「持平」表示无变化。",
+    ])
+
+    return {
+        "type": "weekly_summary",
+        "week": norm_week,
+        "start_date": start_str,
+        "end_date": end_str,
+        "prev_week": prev_week,
+        "prev_start_date": prev_start_str,
+        "prev_end_date": prev_end_str,
+        "title": title,
+        "batch_count": cur["batch_count"],
+        "prev_batch_count": prev["batch_count"],
+        "app_count": cur["app_count"],
+        "prev_app_count": prev["app_count"],
+        "markdown": "\n".join(md),
+    }
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -2693,7 +3432,7 @@ def _build_filtered_batch_report(
     if hit_projects:
         lines.extend([
             "## 项目问题汇总",
-            "| 序号 | 项目名称 | 部门 | 负责人 | 总评分 | 安全评分 | 命中问题数 | P0 | P1 | P2 | P3 |",
+            "| 序号 | 项目名称 | 板块 | 项目经理 | 总评分 | 安全评分 | 命中问题数 | P0 | P1 | P2 | P3 |",
             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ])
         for idx, ps in enumerate(hit_projects, 1):
@@ -2710,7 +3449,7 @@ def _build_filtered_batch_report(
         lines.append("")
         for idx, ps in enumerate(hit_projects, 1):
             lines.append(
-                f"### {idx}. {ps['project_name']}（{ps['department'] or '未分组'} · 负责人：{ps['owner'] or '未指定'} · 共 {ps['matched_count']} 项）"
+                f"### {idx}. {ps['project_name']}（{ps['department'] or '未分组'} · 项目经理：{ps['owner'] or '未指定'} · 共 {ps['matched_count']} 项）"
             )
             lines.append("")
             lines.append("| 序号 | 编号 | 等级 | 质量八性 | 检查项 | 问题标题 | 证据位置 | 影响 | 修复建议 | 工作量 |")
@@ -2755,18 +3494,20 @@ LEDGER_HEADERS: list[str] = [
     "应用",
     "代码地址",
     "分支",
-    "负责人",
+    "项目经理",
     "质量八性",
     "检查项",
     "问题等级",
     "问题明细",
+    "问题出现次数",
+    "问题出现日期",
     "是否需整改",
     "整改计划完成时间",
     "是否整改完成",
     "整改实际完成时间",
     "备注",
 ]
-LEDGER_COL_WIDTHS: list[float] = [8, 25, 24, 18, 38, 13, 12, 13, 22, 10, 52, 12, 16, 13, 16, 28]
+LEDGER_COL_WIDTHS: list[float] = [8, 25, 24, 18, 38, 13, 12, 13, 22, 10, 52, 13, 24, 12, 16, 13, 16, 28]
 
 
 def _sync_runs_to_ledger(
@@ -2789,6 +3530,8 @@ def _sync_runs_to_ledger(
     total_inserted = 0
     total_inherited = 0
     total_updated = 0
+    total_skipped_cadence = 0
+    total_skipped_deleted = 0
 
     # 按时间从早到晚遍历，确保早期批次的人工填报可被后续批次同指纹问题正确继承
     for r in reversed(runs):
@@ -2857,16 +3600,20 @@ def _sync_runs_to_ledger(
                     "fingerprint": fp,
                 })
         if entries:
-            res = db.sync_ledger_entries(date_str, run_id, entries)
+            res = db.sync_ledger_entries(date_str, run_id, entries, mark_synced=not is_running)
             total_batches += 1
             total_inserted += res["inserted"]
             total_inherited += res["inherited"]
             total_updated += res["updated"]
+            total_skipped_cadence += res.get("skipped_cadence", 0)
+            total_skipped_deleted += res.get("skipped_deleted", 0)
     return {
         "synced_batches": total_batches,
         "inserted": total_inserted,
         "inherited": total_inherited,
         "updated": total_updated,
+        "skipped_cadence": total_skipped_cadence,
+        "skipped_deleted": total_skipped_deleted,
     }
 
 
@@ -2927,6 +3674,8 @@ def _ledger_rows_for_export(items: list[dict]) -> list[list[object]]:
             item_label,
             it.get("level", ""),
             it.get("detail", ""),
+            int(it.get("occurrence_count") or 0),
+            it.get("occurrence_dates") or it.get("run_date", ""),
             it.get("need_fix", "是"),
             it.get("planned_due_date", ""),
             it.get("is_fixed", "否"),
@@ -3209,7 +3958,7 @@ class AuditHandler(BaseHTTPRequestHandler):
             if len(segs) == 4 and segs[3] == "rejected" and all(_is_safe_segment(s) for s in segs[:3]):
                 date_str, run_id, pid = segs[0], segs[1], segs[2]
                 if allowed_pids is not None and pid not in allowed_pids:
-                    return self._send_json(403, {"error": "无权查看其他负责人的项目草稿"})
+                    return self._send_json(403, {"error": "无权查看其他项目经理的项目草稿"})
                 res_dir = _resolve_run_file(output_dir, date_str, run_id).parent
                 rej_file = (res_dir / f"{pid}.rejected.md").resolve()
                 if not rej_file.is_relative_to(res_dir.resolve()) or not rej_file.is_file():
@@ -3261,6 +4010,25 @@ class AuditHandler(BaseHTTPRequestHandler):
             if allowed_pids is not None:
                 data["pending_projects"] = [pid for pid in (data.get("pending_projects") or []) if pid in allowed_pids]
             return self._send_json(200, data)
+
+        if path in ("/api/reports/weekly-summary", "/api/reports/weekly-summary/docx"):
+            qs = urllib.parse.parse_qs(parsed.query)
+            week_param = (qs.get("week", [""])[0] or "").strip() or None
+            try:
+                built = _build_weekly_cross_batch_summary(
+                    output_dir,
+                    checklist,
+                    effective_csv,
+                    db,
+                    week=week_param,
+                    allowed_pids=allowed_pids,
+                )
+            except ValueError as exc:
+                return self._send_json(400, {"error": str(exc)})
+            if path.endswith("/docx"):
+                docx_bytes = docx_export.markdown_to_docx_bytes(built["markdown"], title=built["title"])
+                return self._send_docx_bytes(docx_bytes, f"{built['title']}.docx")
+            return self._send_json(200, built)
 
         if path.startswith("/api/reports/"):
             segs = [urllib.parse.unquote(s) for s in path[len("/api/reports/"):].split("/") if s]
@@ -3393,6 +4161,28 @@ class AuditHandler(BaseHTTPRequestHandler):
                 "project_id": target,
             })
             return self._send_json(200, parsed_report)
+
+        if path in ("/api/projects/code-change-report", "/api/projects/code-change-report/docx"):
+            assert cur_user is not None
+            qs = urllib.parse.parse_qs(parsed.query)
+            report_type = (qs.get("type", ["weekly"])[0] or "weekly").strip().lower()
+            period = (qs.get("period", [""])[0] or "").strip() or None
+            try:
+                built = _build_code_change_report(
+                    output_dir,
+                    settings_path,
+                    db,
+                    cur_user,
+                    report_type=report_type,
+                    period=period,
+                )
+            except ValueError as exc:
+                return self._send_json(400, {"error": str(exc)})
+            if path.endswith("/docx"):
+                docx_bytes = docx_export.markdown_to_docx_bytes(built["markdown"], title=built["title"])
+                fname = f"{built['title']}.docx"
+                return self._send_docx_bytes(docx_bytes, fname)
+            return self._send_json(200, built)
 
         if path == "/api/projects/export":
             assert cur_user is not None
@@ -3797,7 +4587,7 @@ class AuditHandler(BaseHTTPRequestHandler):
                 return self._send_json(400, {"error": "无效的 JSON 请求体"})
             req_role = str(payload.get("role") or "user")
             if cur_user.get("role") == "admin" and req_role != "user":
-                return self._send_json(403, {"error": "管理员仅可创建普通用户（负责人）账号"})
+                return self._send_json(403, {"error": "管理员仅可创建普通用户（项目经理）账号"})
             try:
                 created = db.create_user(
                     username=str(payload.get("username") or ""),
@@ -3832,12 +4622,12 @@ class AuditHandler(BaseHTTPRequestHandler):
             items = payload.get("items") or []
             default_password = str(payload.get("default_password") or "")
             if not isinstance(items, list) or not items:
-                return self._send_json(400, {"error": "请至少选择一位要生成的负责人"})
+                return self._send_json(400, {"error": "请至少选择一位要生成的项目经理"})
             if len(default_password) < 6:
                 return self._send_json(400, {"error": "初始密码长度不能少于 6 位"})
             if cur_user.get("role") == "admin":
                 if any(isinstance(it, dict) and str(it.get("role") or "user") != "user" for it in items):
-                    return self._send_json(403, {"error": "管理员仅可批量创建普通用户（负责人）账号"})
+                    return self._send_json(403, {"error": "管理员仅可批量创建普通用户（项目经理）账号"})
             created_list, skipped_list = [], []
             for entry in items:
                 if not isinstance(entry, dict):
@@ -4215,8 +5005,56 @@ class AuditHandler(BaseHTTPRequestHandler):
             )
             return self._send_json(200, res)
 
+        if path == "/api/ledger/batch-delete":
+            if not self._require_role(cur_user, ("superadmin", "admin")):
+                return
+            payload = self._read_json_body()
+            if payload is None or not isinstance(payload.get("ids"), list):
+                return self._send_json(400, {"error": "请提供要删除的台账记录 ID 列表"})
+            raw_ids = payload.get("ids") or []
+            try:
+                entry_ids = [int(x) for x in raw_ids]
+            except (TypeError, ValueError):
+                return self._send_json(400, {"error": "台账记录 ID 格式无效"})
+            if not entry_ids:
+                return self._send_json(400, {"error": "请至少选择一条台账记录"})
+            res = db.delete_ledger_entries(
+                entry_ids,
+                deleted_by=cur_user.get("display_name") or cur_user.get("username", ""),
+            )
+            db.record_audit(
+                cur_user,
+                "batch_delete_ledger",
+                target=f"audit_ledger:{len(res['ids'])}",
+                detail=res,
+                client_ip=client_ip,
+            )
+            return self._send_json(200, res)
+
         if path.startswith("/api/ledger/"):
             segs = [urllib.parse.unquote(s) for s in path[len("/api/ledger/"):].split("/") if s]
+            if len(segs) == 2 and segs[1] == "delete":
+                if not self._require_role(cur_user, ("superadmin", "admin")):
+                    return
+                try:
+                    entry_id = int(segs[0])
+                except ValueError:
+                    return self._send_json(400, {"error": "无效的台账记录 ID"})
+                existing = db.get_ledger_entry(entry_id)
+                if existing is None:
+                    return self._send_json(404, {"error": "未找到该台账记录"})
+                res = db.delete_ledger_entries(
+                    [entry_id],
+                    deleted_by=cur_user.get("display_name") or cur_user.get("username", ""),
+                )
+                db.record_audit(
+                    cur_user,
+                    "delete_ledger",
+                    target=f"ledger#{entry_id}:{existing['project_id']}",
+                    detail={"project_id": existing["project_id"], "level": existing["level"], "title": existing["title"]},
+                    client_ip=client_ip,
+                )
+                return self._send_json(200, {"ok": True, **res})
             if len(segs) == 2 and segs[1] == "update":
                 try:
                     entry_id = int(segs[0])

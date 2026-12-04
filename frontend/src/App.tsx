@@ -43,7 +43,7 @@ type ReportTarget = { date: string; runId: string; target: string };
 const ROLE_BADGE: Record<AuthUser["role"], string> = {
   superadmin: "超管",
   admin: "管理员",
-  user: "负责人",
+  user: "项目经理",
 };
 
 function parseHash(): { page: Page; reportTarget: ReportTarget | null } {

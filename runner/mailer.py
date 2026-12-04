@@ -209,7 +209,7 @@ def _render_owner_email(user: dict, projects: list[dict], date_str: str, run_id:
     html_body = f"""
     <div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;color:#111827;max-width:760px;">
       <div style="background:linear-gradient(120deg,#0f172a,#1d4ed8);color:#fff;padding:18px 22px;border-radius:10px 10px 0 0;">
-        <div style="font-size:16px;font-weight:700;">八性代码质量审查平台 · 负责人结果通知</div>
+        <div style="font-size:16px;font-weight:700;">八性代码质量审查平台 · 项目经理结果通知</div>
         <div style="font-size:12px;opacity:0.85;margin-top:4px;">批次：{html.escape(date_str)} / {html.escape(run_id)} · 共 {len(projects)} 个项目（成功 {ok_n} / 失败 {err_n}）</div>
       </div>
       <div style="border:1px solid #e5e7eb;border-top:none;padding:18px 22px;border-radius:0 0 10px 10px;background:#fff;">

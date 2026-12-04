@@ -2,6 +2,8 @@ import type {
   AuditLogEntry,
   AuthUser,
   CatalogProject,
+  CodeChangeReportResponse,
+  CodeChangeReportType,
   DoctorReport,
   EmailDispatchResult,
   EmailLogEntry,
@@ -187,6 +189,35 @@ export const api = {
     request<ReportResponse>(
       `/api/reports/${encodeURIComponent(date)}/${encodeURIComponent(runId)}/${encodeURIComponent(target)}`
     ),
+  weeklySummaryReport: (week?: string) => {
+    const qs = week ? `?week=${encodeURIComponent(week)}` : "";
+    return request<ReportResponse>(`/api/reports/weekly-summary${qs}`);
+  },
+  downloadWeeklySummaryDocx: async (week?: string, fallbackTitle?: string) => {
+    const qs = week ? `?week=${encodeURIComponent(week)}` : "";
+    const res = await fetch(`/api/reports/weekly-summary/docx${qs}`, { credentials: "same-origin" });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const err = await res.json();
+        if (err?.error) msg = err.error;
+      } catch {
+        // ignore
+      }
+      if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const fname = `${fallbackTitle || `跨批次每周质量汇总报告_${week || "latest"}`}.docx`;
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+  },
   filteredBatchReport: (
     date: string,
     runId: string,
@@ -341,8 +372,25 @@ export const api = {
     return request<LedgerResponse>(`/api/ledger${qs ? `?${qs}` : ""}`);
   },
   syncLedger: () =>
-    request<{ synced_batches: number; inserted: number; inherited: number; updated: number }>("/api/ledger/sync", {
+    request<{
+      synced_batches: number;
+      inserted: number;
+      inherited: number;
+      updated: number;
+      skipped_cadence?: number;
+      skipped_deleted?: number;
+    }>("/api/ledger/sync", {
       method: "POST",
+    }),
+  deleteLedgerEntry: (id: number) =>
+    request<{ ok: boolean; deleted: number; ids: number[] }>(`/api/ledger/${encodeURIComponent(String(id))}/delete`, {
+      method: "POST",
+    }),
+  batchDeleteLedgerEntries: (ids: number[]) =>
+    request<{ deleted: number; ids: number[] }>("/api/ledger/batch-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
     }),
   importLedgerBatch: (payload: { batch: string; filename: string; content_base64?: string; csv_text?: string }) =>
     request<{
@@ -472,6 +520,39 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ project_ids }),
     }),
+  codeChangeReport: (reportType: CodeChangeReportType, period?: string) => {
+    const sp = new URLSearchParams({ type: reportType });
+    if (period) sp.set("period", period);
+    return request<CodeChangeReportResponse>(`/api/projects/code-change-report?${sp.toString()}`);
+  },
+  downloadCodeChangeReportDocx: async (reportType: CodeChangeReportType, period?: string, fallbackTitle?: string) => {
+    const sp = new URLSearchParams({ type: reportType });
+    if (period) sp.set("period", period);
+    const res = await fetch(`/api/projects/code-change-report/docx?${sp.toString()}`, {
+      credentials: "same-origin",
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const err = await res.json();
+        if (err?.error) msg = err.error;
+      } catch {
+        // ignore
+      }
+      if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const fname = `${fallbackTitle || (reportType === "weekly" ? "周代码变更报告" : "月代码变更报告")}.docx`;
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+  },
   saveStaleThresholds: (warn_days: number, critical_days: number) =>
     request<{ stale_thresholds: StaleThresholds }>("/api/projects/stale-thresholds", {
       method: "POST",

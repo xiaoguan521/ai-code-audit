@@ -13,7 +13,7 @@ interface Props {
 const ROLE_LABEL: Record<AuthUser["role"], string> = {
   superadmin: "超级管理员（运维）",
   admin: "管理员",
-  user: "普通用户（负责人）",
+  user: "普通用户（项目经理）",
 };
 
 export function ProfileModal({ user, forcePasswordChange, onUpdated, onClose }: Props) {
@@ -151,7 +151,7 @@ export function ProfileModal({ user, forcePasswordChange, onUpdated, onClose }: 
               />
             </label>
             <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
-              <span className="muted">邮件通知偏好（批次完成后按负责人聚合发送，附带报告附件）</span>
+              <span className="muted">邮件通知偏好（批次完成后按项目经理聚合发送，附带报告附件）</span>
               <select
                 value={emailNotify}
                 onChange={(e) => setEmailNotify(e.target.value as AuthUser["email_notify"])}

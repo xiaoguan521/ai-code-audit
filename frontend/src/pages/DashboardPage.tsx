@@ -15,6 +15,17 @@ function splitOwners(raw?: string): string[] {
   return parts.length > 0 ? parts : ["未指定"];
 }
 
+function extractProjectGroup(projectName?: string): string {
+  const raw = (projectName || "").trim();
+  if (!raw) return "";
+  const idx = raw.indexOf("/");
+  if (idx >= 0) {
+    const before = raw.slice(0, idx).trim();
+    if (before) return before;
+  }
+  return raw;
+}
+
 interface Props {
   data: OverviewResponse | null;
   loading: boolean;
@@ -34,19 +45,27 @@ const fmtPct = (v: number | null | undefined) => (v == null ? "—" : `${Math.ro
 
 export function DashboardPage({ data, loading, onOpenReport }: Props) {
   const [dept, setDept] = useState("");
+  const [projGroup, setProjGroup] = useState("");
   const [owner, setOwner] = useState("");
   const [grade, setGrade] = useState("");
   const [p0Only, setP0Only] = useState(false);
   const [p1Only, setP1Only] = useState(false);
   const [staleOnly, setStaleOnly] = useState(false);
   const [search, setSearch] = useState("");
-  const [sortKey, setSortKey] = useState<keyof ProjectRow>("total");
+  const [sortKey, setSortKey] = useState<keyof ProjectRow | "project_group">("total");
   const [sortAsc, setSortAsc] = useState(true);
-  const [viewMode, setViewMode] = useState<"projects" | "departments" | "owners">("projects");
+  const [viewMode, setViewMode] = useState<"apps" | "projects" | "departments" | "owners">("apps");
   const [tip, setTip] = useState<{ x: number; y: number; html: string } | null>(null);
 
   const rows = data?.rows ?? [];
   const depts = useMemo(() => [...new Set(rows.map((r) => r.department).filter(Boolean))], [rows]);
+  const projGroups = useMemo(
+    () =>
+      [...new Set(rows.map((r) => extractProjectGroup(r.project_name)).filter(Boolean))].sort((a, b) =>
+        a.localeCompare(b, "zh-Hans-CN")
+      ),
+    [rows]
+  );
   const owners = useMemo(() => {
     const s = new Set<string>();
     for (const r of rows) {
@@ -62,22 +81,26 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
       .filter(
         (r) =>
           (!dept || r.department === dept) &&
+          (!projGroup || extractProjectGroup(r.project_name) === projGroup) &&
           (!owner || splitOwners(r.owner).includes(owner)) &&
           (!grade || r.grade === grade) &&
           (!p0Only || (r.P0 || 0) > 0) &&
           (!p1Only || (r.P1 || 0) > 0) &&
           (!staleOnly || r.stale_level === "warning" || r.stale_level === "critical") &&
-          (!q || `${r.project_name} ${r.project_id} ${r.owner} ${r.tech_stack}`.toLowerCase().includes(q))
+          (!q || `${r.project_name} ${r.project_id} ${r.department} ${r.owner} ${r.tech_stack}`.toLowerCase().includes(q))
       )
       .sort((a, b) => {
-        const av = a[sortKey];
-        const bv = b[sortKey];
+        const av = sortKey === "project_group" ? extractProjectGroup(a.project_name) : a[sortKey];
+        const bv = sortKey === "project_group" ? extractProjectGroup(b.project_name) : b[sortKey];
         if (av == null && bv == null) return 0;
         if (av == null) return 1;
         if (bv == null) return -1;
+        if (typeof av === "string" && typeof bv === "string") {
+          return av.localeCompare(bv, "zh-Hans-CN") * (sortAsc ? 1 : -1);
+        }
         return (av > bv ? 1 : av < bv ? -1 : 0) * (sortAsc ? 1 : -1);
       });
-  }, [rows, dept, owner, grade, p0Only, p1Only, staleOnly, search, sortKey, sortAsc]);
+  }, [rows, dept, projGroup, owner, grade, p0Only, p1Only, staleOnly, search, sortKey, sortAsc]);
 
   const kpis = useMemo(() => {
     const scored = filtered.filter((r) => r.total != null);
@@ -103,6 +126,49 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
       staleCrit,
     };
   }, [filtered, rows]);
+
+  const projectSummary = useMemo(() => {
+    const map = new Map<string, ProjectRow[]>();
+    for (const r of rows) {
+      const key = extractProjectGroup(r.project_name) || "未归属";
+      const list = map.get(key);
+      if (list) list.push(r);
+      else map.set(key, [r]);
+    }
+    return [...map.entries()]
+      .map(([projectName, list]) => {
+        const totals = list.map((x) => x.total).filter((v): v is number => v != null);
+        const secs = list.map((x) => x.security).filter((v): v is number => v != null);
+        const deptNames = [...new Set(list.map((x) => (x.department || "").trim()).filter(Boolean))].sort((a, b) =>
+          a.localeCompare(b, "zh-Hans-CN")
+        );
+        const ownerSet = new Set<string>();
+        for (const x of list) {
+          for (const o of splitOwners(x.owner)) {
+            if (o !== "未指定") ownerSet.add(o);
+          }
+        }
+        const ownerNames = [...ownerSet].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+        return {
+          project: projectName,
+          departments: deptNames.join("、") || "未分组",
+          owners: ownerNames.join("、") || "未指定",
+          count: list.length,
+          scored: totals.length,
+          avgTotal: totals.length ? totals.reduce((a, b) => a + b, 0) / totals.length : null,
+          avgSec: secs.length ? secs.reduce((a, b) => a + b, 0) / secs.length : null,
+          p0: list.reduce((a, x) => a + (x.P0 || 0), 0),
+          p1: list.reduce((a, x) => a + (x.P1 || 0), 0),
+          failed: list.filter((x) => x.status === "error").length,
+        };
+      })
+      .sort((a, b) => {
+        if (a.avgTotal == null && b.avgTotal == null) return b.count - a.count;
+        if (a.avgTotal == null) return 1;
+        if (b.avgTotal == null) return -1;
+        return a.avgTotal - b.avgTotal;
+      });
+  }, [rows]);
 
   const deptSummary = useMemo(() => {
     const map = new Map<string, ProjectRow[]>();
@@ -176,8 +242,30 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
     let lines: string[] = [];
     let filename = `audit_dashboard_${dateTag}.csv`;
 
-    if (viewMode === "departments") {
-      const header = ["部门", "项目数", "已评分", "平均总评分", "平均安全分", "P0", "P1", "最近失败"];
+    if (viewMode === "projects") {
+      const header = ["项目", "所属板块", "项目经理", "应用数", "已评分", "平均总评分", "平均安全分", "P0", "P1", "最近失败"];
+      lines = [
+        header.join(","),
+        ...projectSummary.map((p) =>
+          [
+            p.project,
+            p.departments,
+            p.owners,
+            p.count,
+            p.scored,
+            p.avgTotal != null ? p.avgTotal.toFixed(1) : "",
+            p.avgSec != null ? p.avgSec.toFixed(1) : "",
+            p.p0,
+            p.p1,
+            p.failed,
+          ]
+            .map(csvCell)
+            .join(",")
+        ),
+      ];
+      filename = `audit_dashboard_projects_${dateTag}.csv`;
+    } else if (viewMode === "departments") {
+      const header = ["板块", "应用数", "已评分", "平均总评分", "平均安全分", "P0", "P1", "最近失败"];
       lines = [
         header.join(","),
         ...deptSummary.map((d) =>
@@ -195,9 +283,9 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
             .join(",")
         ),
       ];
-      filename = `audit_dashboard_departments_${dateTag}.csv`;
+      filename = `audit_dashboard_sectors_${dateTag}.csv`;
     } else if (viewMode === "owners") {
-      const header = ["负责人", "所属部门", "项目数", "已评分", "平均总评分", "平均安全分", "P0", "P1", "最近失败"];
+      const header = ["项目经理", "所属板块", "应用数", "已评分", "平均总评分", "平均安全分", "P0", "P1", "最近失败"];
       lines = [
         header.join(","),
         ...ownerSummary.map((o) =>
@@ -216,17 +304,17 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
             .join(",")
         ),
       ];
-      filename = `audit_dashboard_owners_${dateTag}.csv`;
+      filename = `audit_dashboard_managers_${dateTag}.csv`;
     } else {
       const header = [
-        "项目ID", "项目名称", "部门", "负责人", "总评分", "较上次", "档位",
+        "应用ID", "应用名称", "项目", "板块", "项目经理", "总评分", "较上次", "档位",
         "安全评分", "覆盖率", "P0", "P1", "P2", "P3", "代码行数(LOC)", "最后提交时间", "未维护天数", "最近扫描日期", "提交",
       ];
       lines = [
         header.join(","),
         ...filtered.map((r) =>
           [
-            r.project_id, r.project_name, r.department, r.owner,
+            r.project_id, r.project_name, extractProjectGroup(r.project_name), r.department, r.owner,
             r.total ?? "", r.delta_total ?? "", r.grade,
             r.security ?? "", r.coverage != null ? `${Math.round(r.coverage * 100)}%` : "",
             r.P0, r.P1, r.P2, r.P3,
@@ -246,11 +334,11 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
     URL.revokeObjectURL(url);
   };
 
-  const toggleSort = (k: keyof ProjectRow) => {
+  const toggleSort = (k: keyof ProjectRow | "project_group") => {
     if (sortKey === k) setSortAsc(!sortAsc);
     else {
       setSortKey(k);
-      setSortAsc(k === "project_name" || k === "department");
+      setSortAsc(k === "project_name" || k === "project_group" || k === "department");
     }
   };
 
@@ -266,7 +354,7 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
       <div className="tiles">
         <div className="card kpi-static">
           <div className="tile-label">
-            <span>纳入项目数</span>
+            <span>纳入应用数</span>
             <span className="kpi-badge-static">统计</span>
           </div>
           <div className="tile-value">{kpis.totalCount}</div>
@@ -292,9 +380,9 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
         </div>
         <div
           className={`card kpi-clickable tone-critical ${p0Only ? "active" : ""}`}
-          title="点击筛选存在 P0 致命问题的项目"
+          title="点击筛选存在 P0 致命问题的应用"
           onClick={() => {
-            setViewMode("projects");
+            setViewMode("apps");
             setP0Only((v) => !v);
           }}
         >
@@ -308,14 +396,14 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
             {kpis.p0}
           </div>
           <div className="tile-note">
-            涉及 {kpis.p0Projects} 个项目 · 安全类 {kpis.secP0} 个
+            涉及 {kpis.p0Projects} 个应用 · 安全类 {kpis.secP0} 个
           </div>
         </div>
         <div
           className={`card kpi-clickable tone-warning ${p1Only ? "active" : ""}`}
-          title="点击筛选存在 P1 严重问题的项目"
+          title="点击筛选存在 P1 严重问题的应用"
           onClick={() => {
-            setViewMode("projects");
+            setViewMode("apps");
             setP1Only((v) => !v);
           }}
         >
@@ -329,15 +417,15 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
             {kpis.p1}
           </div>
           <div className="tile-note">
-            涉及 {kpis.p1Projects} 个项目
+            涉及 {kpis.p1Projects} 个应用
             {data?.latest_run ? ` · 最新 ${data.latest_run.date}` : ""}
           </div>
         </div>
         <div
           className={`card kpi-clickable tone-warning ${staleOnly ? "active" : ""}`}
-          title="点击筛选长期未维护项目"
+          title="点击筛选长期未维护应用"
           onClick={() => {
-            setViewMode("projects");
+            setViewMode("apps");
             setStaleOnly((v) => !v);
           }}
         >
@@ -442,7 +530,7 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
         </div>
 
         <div className="card">
-          <div className="card-title">八个维度项目均分</div>
+          <div className="card-title">八个维度应用均分</div>
           {dims.map((d) => (
             <div className="dim-row" key={d.id}>
               <span title={d.name}>
@@ -465,41 +553,52 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
       <div className="card">
         <div className="card-title" style={{ flexWrap: "wrap" }}>
           <span>
-            {viewMode === "projects"
-              ? "项目质量排行（点击行查看报告）"
+            {viewMode === "apps"
+              ? "应用质量排行（点击行查看报告）"
+              : viewMode === "projects"
+              ? "项目质量汇总（点击行下钻该应用列表）"
               : viewMode === "departments"
-              ? "部门质量汇总（点击行下钻该项目列表）"
-              : "负责人质量汇总（点击行下钻该项目列表）"}
+              ? "板块质量汇总（点击行下钻该应用列表）"
+              : "项目经理质量汇总（点击行下钻该应用列表）"}
           </span>
           <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+            <button
+              className={`btn ${viewMode === "apps" ? "btn-primary" : ""}`}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => setViewMode("apps")}
+            >
+              应用排行 ({filtered.length})
+            </button>
             <button
               className={`btn ${viewMode === "projects" ? "btn-primary" : ""}`}
               style={{ padding: "4px 10px", fontSize: 12 }}
               onClick={() => setViewMode("projects")}
             >
-              项目排行 ({filtered.length})
+              项目排行 ({projectSummary.length})
             </button>
             <button
               className={`btn ${viewMode === "departments" ? "btn-primary" : ""}`}
               style={{ padding: "4px 10px", fontSize: 12 }}
               onClick={() => setViewMode("departments")}
             >
-              按部门汇总 ({deptSummary.length})
+              按板块汇总 ({deptSummary.length})
             </button>
             <button
               className={`btn ${viewMode === "owners" ? "btn-primary" : ""}`}
               style={{ padding: "4px 10px", fontSize: 12 }}
               onClick={() => setViewMode("owners")}
             >
-              按负责人汇总 ({ownerSummary.length})
+              按项目经理汇总 ({ownerSummary.length})
             </button>
             <button
               className="btn"
               style={{ padding: "4px 10px", fontSize: 12 }}
               onClick={handleExportCsv}
               disabled={
-                viewMode === "projects"
+                viewMode === "apps"
                   ? filtered.length === 0
+                  : viewMode === "projects"
+                  ? projectSummary.length === 0
                   : viewMode === "departments"
                   ? deptSummary.length === 0
                   : ownerSummary.length === 0
@@ -510,13 +609,76 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
           </div>
         </div>
 
-        {viewMode === "departments" ? (
+        {viewMode === "projects" ? (
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>部门</th>
-                  <th className="num">项目数</th>
+                  <th>项目</th>
+                  <th>所属板块</th>
+                  <th>项目经理</th>
+                  <th className="num">应用数</th>
+                  <th className="num">已评分</th>
+                  <th className="num">平均总评分</th>
+                  <th className="num">平均安全分</th>
+                  <th className="num">P0</th>
+                  <th className="num">P1</th>
+                  <th className="num">最近失败</th>
+                </tr>
+              </thead>
+              <tbody>
+                {projectSummary.map((p) => (
+                  <tr
+                    key={p.project}
+                    className="clickable"
+                    onClick={() => {
+                      setProjGroup(p.project === "未归属" ? "" : p.project);
+                      setDept("");
+                      setOwner("");
+                      setViewMode("apps");
+                    }}
+                  >
+                    <td>
+                      <b>{p.project}</b>
+                    </td>
+                    <td className="muted" style={{ fontSize: 12.5 }}>{p.departments}</td>
+                    <td className="muted" style={{ fontSize: 12.5 }}>{p.owners}</td>
+                    <td className="num">{p.count}</td>
+                    <td className="num">{p.scored}</td>
+                    <td className="num">
+                      <b>{fmt1(p.avgTotal)}</b>
+                    </td>
+                    <td className="num">
+                      <b>{fmt1(p.avgSec)}</b>
+                    </td>
+                    <td className="num" style={{ color: p.p0 > 0 ? "var(--critical)" : undefined }}>
+                      {p.p0}
+                    </td>
+                    <td className="num" style={{ color: p.p1 > 0 ? "var(--serious)" : undefined }}>
+                      {p.p1}
+                    </td>
+                    <td className="num" style={{ color: p.failed > 0 ? "var(--critical)" : undefined }}>
+                      {p.failed}
+                    </td>
+                  </tr>
+                ))}
+                {projectSummary.length === 0 && (
+                  <tr>
+                    <td colSpan={10} className="muted" style={{ textAlign: "center", padding: 24 }}>
+                      暂无项目汇总数据
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        ) : viewMode === "departments" ? (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>板块</th>
+                  <th className="num">应用数</th>
                   <th className="num">已评分</th>
                   <th className="num">平均总评分</th>
                   <th className="num">平均安全分</th>
@@ -532,8 +694,9 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
                     className="clickable"
                     onClick={() => {
                       setDept(d.department === "未分组" ? "" : d.department);
+                      setProjGroup("");
                       setOwner("");
-                      setViewMode("projects");
+                      setViewMode("apps");
                     }}
                   >
                     <td>
@@ -566,9 +729,9 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
             <table>
               <thead>
                 <tr>
-                  <th>负责人</th>
-                  <th>所属部门</th>
-                  <th className="num">项目数</th>
+                  <th>项目经理</th>
+                  <th>所属板块</th>
+                  <th className="num">应用数</th>
                   <th className="num">已评分</th>
                   <th className="num">平均总评分</th>
                   <th className="num">平均安全分</th>
@@ -585,7 +748,8 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
                     onClick={() => {
                       setOwner(o.owner);
                       setDept("");
-                      setViewMode("projects");
+                      setProjGroup("");
+                      setViewMode("apps");
                     }}
                   >
                     <td>
@@ -614,7 +778,7 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
                 {ownerSummary.length === 0 && (
                   <tr>
                     <td colSpan={9} className="muted" style={{ textAlign: "center", padding: 24 }}>
-                      暂无负责人汇总数据
+                      暂无项目经理汇总数据
                     </td>
                   </tr>
                 )}
@@ -625,15 +789,23 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
           <>
             <div className="filters">
           <select value={dept} onChange={(e) => setDept(e.target.value)}>
-            <option value="">全部部门</option>
+            <option value="">全部板块</option>
             {depts.map((d) => (
               <option key={d} value={d}>
                 {d}
               </option>
             ))}
           </select>
+          <select value={projGroup} onChange={(e) => setProjGroup(e.target.value)}>
+            <option value="">全部项目</option>
+            {projGroups.map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+          </select>
           <select value={owner} onChange={(e) => setOwner(e.target.value)}>
-            <option value="">全部负责人</option>
+            <option value="">全部项目经理</option>
             {owners.map((o) => (
               <option key={o} value={o}>
                 {o}
@@ -649,7 +821,7 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
             ))}
           </select>
           <input
-            placeholder="搜索项目名 / ID / 负责人 / 技术栈"
+            placeholder="搜索应用名 / 项目 / ID / 项目经理 / 技术栈"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             style={{ minWidth: 240 }}
@@ -683,12 +855,15 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
             <thead>
               <tr>
                 <th className="sortable" onClick={() => toggleSort("project_name")}>
-                  项目 {sortKey === "project_name" ? (sortAsc ? "▲" : "▼") : ""}
+                  应用 {sortKey === "project_name" ? (sortAsc ? "▲" : "▼") : ""}
+                </th>
+                <th className="sortable" onClick={() => toggleSort("project_group")}>
+                  项目 {sortKey === "project_group" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th className="sortable" onClick={() => toggleSort("department")}>
-                  部门 {sortKey === "department" ? (sortAsc ? "▲" : "▼") : ""}
+                  板块 {sortKey === "department" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
-                <th>负责人</th>
+                <th>项目经理</th>
                 <th className="num sortable" onClick={() => toggleSort("total")}>
                   总评分 {sortKey === "total" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
@@ -732,6 +907,7 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
                         {r.project_id}
                       </div>
                     </td>
+                    <td>{extractProjectGroup(r.project_name) || "—"}</td>
                     <td>{r.department || "—"}</td>
                     <td>{r.owner || "—"}</td>
                     <td className="num">
@@ -803,8 +979,8 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
               })}
               {filtered.length === 0 && (
                 <tr>
-                  <td colSpan={13} className="muted" style={{ textAlign: "center", padding: 24 }}>
-                    没有符合条件的项目
+                  <td colSpan={14} className="muted" style={{ textAlign: "center", padding: 24 }}>
+                    没有符合条件的应用
                   </td>
                 </tr>
               )}

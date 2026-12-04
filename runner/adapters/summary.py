@@ -315,7 +315,7 @@ def _build_structured_summary(analyses: list[dict], checklist: dict) -> tuple[st
         "",
         "| 指标 | 数值 |",
         "|---|---|",
-        f"| 报告总数 | {n_reports} 份原始报告（覆盖 {len(depts)} 部门/板块、{len(groups)} 项目/单元） |",
+        f"| 报告总数 | {n_reports} 份原始报告（覆盖 {len(depts)} 板块、{len(groups)} 项目/单元） |",
         f"| 平均总评分 | {f'{avg_total:.2f} / 10' if avg_total is not None else '暂不评分'} |",
         f"| 评分范围 | {f'{min_total:.1f} ~ {max_total:.1f}' if min_total is not None and max_total is not None else '—'} |",
         f"| 高风险（<5.0） | {len(high_risk)} 份（{pct(len(high_risk), len(totals))}） |",

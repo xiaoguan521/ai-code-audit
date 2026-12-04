@@ -221,9 +221,20 @@ export interface ReportIssue {
 }
 
 export interface ReportResponse {
-  type: "project" | "summary" | "filtered";
-  date: string;
-  run_id: string;
+  type: "project" | "summary" | "filtered" | "weekly_summary";
+  date?: string;
+  run_id?: string;
+  week?: string;
+  start_date?: string;
+  end_date?: string;
+  prev_week?: string;
+  prev_start_date?: string;
+  prev_end_date?: string;
+  title?: string;
+  batch_count?: number;
+  prev_batch_count?: number;
+  app_count?: number;
+  prev_app_count?: number;
   project_id?: string | null;
   level_group?: string;
   level_label?: string;
@@ -487,6 +498,8 @@ export interface LedgerEntry {
   title: string;
   detail: string;
   fingerprint: string;
+  occurrence_count: number;
+  occurrence_dates: string;
   need_fix: "是" | "否" | string;
   planned_due_date: string;
   is_fixed: "是" | "否" | string;
@@ -645,4 +658,46 @@ export interface DoctorReport {
   errors: number;
   warnings: number;
   checks: DoctorCheck[];
+}
+
+export type CodeChangeReportType = "weekly" | "monthly";
+
+export interface CodeChangeDimensionRow {
+  name: string;
+  opening_loc: number;
+  added_lines: number;
+  deleted_lines: number;
+  closing_loc: number;
+  app_count: number;
+}
+
+export interface CodeChangeReportSection {
+  key: string;
+  title: string;
+  dim_label: string;
+  rows: CodeChangeDimensionRow[];
+}
+
+export interface CodeChangeReportResponse {
+  report_type: CodeChangeReportType;
+  period: string;
+  start_date: string;
+  end_date: string;
+  title: string;
+  generated_at: string;
+  summary: {
+    app_count: number;
+    project_count: number;
+    git_count: number;
+    cached_count: number;
+    snapshot_count: number;
+    opening_loc: number;
+    added_lines: number;
+    deleted_lines: number;
+    closing_loc: number;
+    net_change: number;
+    commits: number;
+  };
+  sections: CodeChangeReportSection[];
+  markdown: string;
 }

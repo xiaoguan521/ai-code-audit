@@ -466,7 +466,7 @@ export function RunsPage({ currentUser, onOpenReport, onScanStarted, onFixProjec
                   <button
                     className="btn"
                     disabled={actionBusy}
-                    title="按负责人聚合发送本批次结果邮件（含 Word/Markdown 报告附件）"
+                    title="按项目经理聚合发送本批次结果邮件（含 Word/Markdown 报告附件）"
                     onClick={() => void handleSendBatchEmails()}
                   >
                     <Mail size={14} /> 发送邮件通知
@@ -593,7 +593,7 @@ export function RunsPage({ currentUser, onOpenReport, onScanStarted, onFixProjec
               </button>
 
               <select value={deptFilter} onChange={(e) => setDeptFilter(e.target.value)}>
-                <option value="">全部部门 ({departments.length})</option>
+                <option value="">全部板块 ({departments.length})</option>
                 {departments.map((d) => (
                   <option key={d} value={d}>
                     {d}
@@ -602,7 +602,7 @@ export function RunsPage({ currentUser, onOpenReport, onScanStarted, onFixProjec
               </select>
 
               <input
-                placeholder="搜索项目 / ID / 部门 / 负责人 / 报错"
+                placeholder="搜索项目 / ID / 板块 / 项目经理 / 报错"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 style={{ minWidth: 220 }}
@@ -618,7 +618,7 @@ export function RunsPage({ currentUser, onOpenReport, onScanStarted, onFixProjec
                 <thead>
                   <tr>
                     <th>项目</th>
-                    <th>部门</th>
+                    <th>板块</th>
                     <th>状态</th>
                     <th>扫描类型</th>
                     <th className="num">总分</th>
@@ -794,7 +794,7 @@ export function RunsPage({ currentUser, onOpenReport, onScanStarted, onFixProjec
         description={
           confirmKind === "delete_run"
             ? "该批次的运行记录与项目报告将被彻底清除；若项目最新基线指向该批次，系统会自动回退到上一次有效扫描结果。"
-            : `将按项目负责人聚合发送批次（${activeDate} / ${activeRunId}）的 HTML 报告与附件（并按配置抄送管理汇总）。`
+            : `将按项目经理聚合发送批次（${activeDate} / ${activeRunId}）的 HTML 报告与附件（并按配置抄送管理汇总）。`
         }
         confirmLabel={confirmKind === "delete_run" ? "永久删除批次" : "确认发送邮件"}
         error={confirmError}

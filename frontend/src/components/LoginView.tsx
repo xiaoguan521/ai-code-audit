@@ -38,7 +38,7 @@ const AI_TELEMETRY_LINES = [
   { tag: "AST-MAP", text: "构建仓库代码地图 · 识别核心入口 / 鉴权 / 数据访问链路" },
   { tag: "SEC-SCAN", text: "静态预扫描联动 Semgrep & 密钥防泄露门禁检查中..." },
   { tag: "SCORING", text: "八维加权模型收敛 · 自动输出 Markdown & Word 报告" },
-  { tag: "RBAC", text: "多角色隔离通道激活 · 超管 / 管理员 / 负责人分级鉴权" },
+  { tag: "RBAC", text: "多角色隔离通道激活 · 超管 / 管理员 / 项目经理分级鉴权" },
 ];
 
 export function LoginView({
@@ -227,7 +227,7 @@ export function LoginView({
               <div>
                 <div className="ai-card-title">身份安全验证</div>
                 <div className="ai-card-subtitle">
-                  <Sparkles size={12} /> 超级管理员 / 管理员 / 项目负责人统一入口
+                  <Sparkles size={12} /> 超级管理员 / 管理员 / 项目经理统一入口
                 </div>
               </div>
             </div>

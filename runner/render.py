@@ -283,7 +283,7 @@ def render_all(outdir: Path, date: str, projects_csv: Path, settings: dict) -> N
          f"- 平均总评分 {fmt(avg('total'))}，平均安全评分 {fmt(avg('security'))}",
          f"- 问题合计：" + " / ".join(f"{lv} {sum(r.get(lv, 0) or 0 for r in rows)}" for lv in LEVELS),
          f"- 较上次新增 P0/P1：{sum(r.get('new_p0p1', 0) or 0 for r in rows)}\n",
-         "| 项目 | 部门 | 负责人 | 总评分 | 档位 | 变化 | 安全评分 | 安全 P0/P1 | 覆盖率 | P0/P1/P2/P3 | 扫描类型 |",
+         "| 项目 | 板块 | 项目经理 | 总评分 | 档位 | 变化 | 安全评分 | 安全 P0/P1 | 覆盖率 | P0/P1/P2/P3 | 扫描类型 |",
          "|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: (r.get("total") is None, r.get("security") if r.get("security") is not None else 99)):
         S.append(f"| {r['project_name']} | {r.get('department', '')} | {r.get('owner', '')} | {fmt(r.get('total'))} | {r.get('grade', '')} | "
