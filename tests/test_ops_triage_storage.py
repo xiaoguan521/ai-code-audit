@@ -907,6 +907,21 @@ class OpsTriageStorageTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(len(after_batch_del["items"]), 0)
 
+        # 6. 端到端 HTTP 验证周/月代码变更报告与跨批次每周汇总报告（含 Word .docx 下载）
+        code, w_chg = sa.request("GET", "/api/projects/code-change-report?type=weekly&period=2026-W49")
+        self.assertEqual(code, 200)
+        self.assertIn("周代码变更报告", w_chg["markdown"])
+        code, m_docx = sa.request_raw("GET", "/api/projects/code-change-report/docx?type=monthly&period=2026-12")
+        self.assertEqual(code, 200)
+        self.assertTrue(m_docx.startswith(b"PK\x03\x04"))
+
+        code, w_sum = sa.request("GET", "/api/reports/weekly-summary?week=2026-W49")
+        self.assertEqual(code, 200)
+        self.assertIn("跨批次每周质量汇总报告", w_sum["markdown"])
+        code, w_sum_docx = sa.request_raw("GET", "/api/reports/weekly-summary/docx?week=2026-W49")
+        self.assertEqual(code, 200)
+        self.assertTrue(w_sum_docx.startswith(b"PK\x03\x04"))
+
 
 if __name__ == "__main__":
     unittest.main()

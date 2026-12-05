@@ -1297,7 +1297,7 @@ def _build_code_change_report(
     all_projects = db.list_projects()
     visible = [
         p for p in all_projects
-        if user is None or platform_db.user_can_access_project(user, p)
+        if user is None or platform_db.user_owns_project(user, p)
     ]
 
     since_ts = f"{start_str} 00:00:00"
@@ -4027,7 +4027,11 @@ class AuditHandler(BaseHTTPRequestHandler):
                 return self._send_json(400, {"error": str(exc)})
             if path.endswith("/docx"):
                 docx_bytes = docx_export.markdown_to_docx_bytes(built["markdown"], title=built["title"])
-                return self._send_docx_bytes(docx_bytes, f"{built['title']}.docx")
+                return self._send_binary(
+                    docx_bytes,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    f"{built['title']}.docx",
+                )
             return self._send_json(200, built)
 
         if path.startswith("/api/reports/"):
@@ -4170,7 +4174,7 @@ class AuditHandler(BaseHTTPRequestHandler):
             try:
                 built = _build_code_change_report(
                     output_dir,
-                    settings_path,
+                    self.cfg["settings_path"],
                     db,
                     cur_user,
                     report_type=report_type,
@@ -4181,7 +4185,11 @@ class AuditHandler(BaseHTTPRequestHandler):
             if path.endswith("/docx"):
                 docx_bytes = docx_export.markdown_to_docx_bytes(built["markdown"], title=built["title"])
                 fname = f"{built['title']}.docx"
-                return self._send_docx_bytes(docx_bytes, fname)
+                return self._send_binary(
+                    docx_bytes,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    fname,
+                )
             return self._send_json(200, built)
 
         if path == "/api/projects/export":
