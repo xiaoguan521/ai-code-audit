@@ -291,6 +291,55 @@ class CodeChangeReportTest(unittest.TestCase):
             self.assertNotIn("P2", after)
             self.assertEqual(after["P3"]["occurrence_count"], 2)
 
+    def test_ledger_same_fingerprint_different_level_no_unique_conflict(self) -> None:
+        """同批次或跨批次出现同指纹但不同等级的问题时，不应触发 UNIQUE 约束冲突，并保留更高风险等级。"""
+        with tempfile.TemporaryDirectory() as td:
+            db = platform_db.PlatformDB(Path(td) / "platform.db")
+
+            # 1. 同批次内同一 (project_id, fingerprint) 同时出现 P2 与 P1（以及 P3 与 P2）
+            res1 = db.sync_ledger_entries(
+                "2026-11-02",
+                "w1",
+                [
+                    {"project_id": "app-1", "project_name": "项目A", "level": "P2", "item_id": "1.1", "title": "dup issue", "fingerprint": "fp-same"},
+                    {"project_id": "app-1", "project_name": "项目A", "level": "P1", "item_id": "1.1", "title": "dup issue", "fingerprint": "fp-same"},
+                    {"project_id": "app-1", "project_name": "项目A", "level": "P3", "item_id": "2.1", "title": "dup p2p3", "fingerprint": "fp-p2p3"},
+                    {"project_id": "app-1", "project_name": "项目A", "level": "P2", "item_id": "2.1", "title": "dup p2p3", "fingerprint": "fp-p2p3"},
+                ],
+            )
+            self.assertEqual(res1["inserted"], 2)
+            rows = {r["fingerprint"]: r for r in db.list_ledger_entries()}
+            self.assertEqual(rows["fp-same"]["level"], "P1")
+            self.assertEqual(rows["fp-p2p3"]["level"], "P2")
+
+            # 2. 跨批次同指纹等级变化（W2 中 fp-same 从 P1 变为 P0）：单行合并并更新等级与出现次数
+            res2 = db.sync_ledger_entries(
+                "2026-11-09",
+                "w2",
+                [
+                    {"project_id": "app-1", "project_name": "项目A", "level": "P0", "item_id": "1.1", "title": "dup issue", "fingerprint": "fp-same"},
+                ],
+            )
+            self.assertEqual(res2["inherited"], 1)
+            rows2 = {r["fingerprint"]: r for r in db.list_ledger_entries()}
+            self.assertEqual(len(rows2), 2)
+            self.assertEqual(rows2["fp-same"]["level"], "P0")
+            self.assertEqual(rows2["fp-same"]["occurrence_count"], 1)
+            self.assertEqual(rows2["fp-same"]["occurrence_dates"], "2026-11-02、2026-11-09")
+
+            # 3. 软删除后，即使后续批次以不同等级重现，也应继续跳过不拉回
+            db.delete_ledger_entries([rows2["fp-same"]["id"]], deleted_by="admin")
+            res3 = db.sync_ledger_entries(
+                "2026-11-16",
+                "w3",
+                [
+                    {"project_id": "app-1", "project_name": "项目A", "level": "P1", "item_id": "1.1", "title": "dup issue", "fingerprint": "fp-same"},
+                ],
+            )
+            self.assertEqual(res3["skipped_deleted"], 1)
+            rows3 = {r["fingerprint"]: r for r in db.list_ledger_entries()}
+            self.assertNotIn("fp-same", rows3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -627,44 +627,61 @@ class PlatformDB:
                 if col_name not in ledger_cols:
                     conn.execute(f"ALTER TABLE audit_ledger ADD COLUMN {col_name} {col_def}")
             if added_occ_col:
-                # 首次升级：为历史台账回填出现日期并按 (project_id, level, fingerprint) 合并旧多批次重复行
+                # 首次升级：为历史台账回填出现日期
                 conn.execute(
                     "UPDATE audit_ledger SET occurrence_dates = run_date WHERE occurrence_dates = ''"
                 )
-                dup_groups = conn.execute(
+            # 合并同一 (project_id, fingerprint) 下因历史按 level 拆行产生的重复活跃记录，避免与 UNIQUE(run_date, run_id, project_id, fingerprint) 冲突
+            dup_groups = conn.execute(
+                """
+                SELECT project_id, fingerprint, COUNT(*) AS cnt
+                FROM audit_ledger
+                WHERE deleted_at IS NULL
+                GROUP BY project_id, fingerprint
+                HAVING cnt > 1
+                """
+            ).fetchall()
+            for grp in dup_groups:
+                rows_g = conn.execute(
                     """
-                    SELECT project_id, level, fingerprint, COUNT(*) AS cnt
+                    SELECT id, run_date, run_id, batch_key, level, occurrence_count, occurrence_dates,
+                           need_fix, planned_due_date, planned_due_manual,
+                           is_fixed, actual_fix_date, remark, updated_by
                     FROM audit_ledger
-                    WHERE deleted_at IS NULL
-                    GROUP BY project_id, level, fingerprint
-                    HAVING cnt > 1
-                    """
+                    WHERE deleted_at IS NULL AND project_id = ? AND fingerprint = ?
+                    ORDER BY run_date ASC, id ASC
+                    """,
+                    (grp["project_id"], grp["fingerprint"]),
                 ).fetchall()
-                for grp in dup_groups:
-                    rows_g = conn.execute(
-                        """
-                        SELECT id, run_date, run_id, batch_key, need_fix, planned_due_date, planned_due_manual,
-                               is_fixed, actual_fix_date, remark, updated_by
-                        FROM audit_ledger
-                        WHERE deleted_at IS NULL AND project_id = ? AND level = ? AND fingerprint = ?
-                        ORDER BY run_date ASC, id ASC
-                        """,
-                        (grp["project_id"], grp["level"], grp["fingerprint"]),
-                    ).fetchall()
-                    if len(rows_g) <= 1:
-                        continue
-                    keep = rows_g[-1]
-                    dates_list = sorted({str(x["run_date"] or "").strip() for x in rows_g if str(x["run_date"] or "").strip()})
-                    occ_cnt = max(0, len(rows_g) - 1)
-                    conn.execute(
-                        "UPDATE audit_ledger SET occurrence_count = ?, occurrence_dates = ? WHERE id = ?",
-                        (occ_cnt, "、".join(dates_list), int(keep["id"])),
-                    )
-                    drop_ids = [int(x["id"]) for x in rows_g[:-1]]
-                    conn.execute(
-                        f"DELETE FROM audit_ledger WHERE id IN ({','.join('?' for _ in drop_ids)})",
-                        drop_ids,
-                    )
+                if len(rows_g) <= 1:
+                    continue
+                keep = rows_g[-1]
+                all_dates: list[str] = []
+                for x in rows_g:
+                    raw_dates = str(x["occurrence_dates"] or x["run_date"] or "")
+                    for part in re.split(r"[、,，\s]+", raw_dates):
+                        p = part.strip()
+                        if p:
+                            all_dates.append(p)
+                dates_list = sorted(set(all_dates))
+                occ_cnt = max(
+                    0,
+                    len(dates_list) - 1,
+                    max(int(x["occurrence_count"] or 0) for x in rows_g),
+                )
+                best_level = min(
+                    (str(x["level"] or "P3").upper() for x in rows_g),
+                    key=self._ledger_level_rank,
+                )
+                conn.execute(
+                    "UPDATE audit_ledger SET level = ?, occurrence_count = ?, occurrence_dates = ? WHERE id = ?",
+                    (best_level, occ_cnt, "、".join(dates_list), int(keep["id"])),
+                )
+                drop_ids = [int(x["id"]) for x in rows_g[:-1]]
+                conn.execute(
+                    f"DELETE FROM audit_ledger WHERE id IN ({','.join('?' for _ in drop_ids)})",
+                    drop_ids,
+                )
             if added_manual_col:
                 # 首次升级：对尚未人工修改过的历史台账行按各自批次日期重新纠正计划完成时间
                 rows_to_fix = conn.execute(
@@ -2061,6 +2078,11 @@ class PlatformDB:
         return d - dt.timedelta(days=d.weekday())
 
     @staticmethod
+    def _ledger_level_rank(level: str) -> int:
+        lv = str(level or "P3").strip().upper()
+        return {"P0": 0, "P1": 1, "P2": 2, "P3": 3}.get(lv, 4)
+
+    @staticmethod
     def _ledger_level_group(level: str) -> str:
         lv = str(level or "P3").strip().upper()
         if lv == "P0":
@@ -2101,13 +2123,27 @@ class PlatformDB:
         week_monday_str = batch_monday.isoformat()
         inserted, inherited, updated, skipped_cadence, skipped_deleted = 0, 0, 0, 0, 0
 
-        # 按 project_id -> level_group 分组，以便按各应用首次入账周次计算相对周数
-        by_proj: dict[str, dict[str, list[dict]]] = {}
+        # 同批次内同一 (project_id, fingerprint) 若因模型判定波动出现多条（含不同等级），先按更高风险等级去重，避免撞上 UNIQUE(run_date, run_id, project_id, fingerprint)
+        dedup_entries: dict[tuple[str, str], dict] = {}
         for item in entries:
             pid = str(item.get("project_id") or "").strip()
             fp = str(item.get("fingerprint") or "").strip()
             if not pid or not fp:
                 continue
+            key = (pid, fp)
+            prev = dedup_entries.get(key)
+            if prev is None:
+                dedup_entries[key] = item
+            else:
+                new_rank = self._ledger_level_rank(str(item.get("level") or "P3"))
+                old_rank = self._ledger_level_rank(str(prev.get("level") or "P3"))
+                if new_rank < old_rank:
+                    dedup_entries[key] = item
+
+        # 按 project_id -> level_group 分组，以便按各应用首次入账周次计算相对周数
+        by_proj: dict[str, dict[str, list[dict]]] = {}
+        for item in dedup_entries.values():
+            pid = str(item.get("project_id") or "").strip()
             lg = self._ledger_level_group(str(item.get("level") or "P3"))
             by_proj.setdefault(pid, {}).setdefault(lg, []).append(item)
 
@@ -2188,14 +2224,14 @@ class PlatformDB:
 
                         existing = conn.execute(
                             """
-                            SELECT id, run_date, run_id, planned_due_manual, updated_by,
+                            SELECT id, run_date, run_id, level, planned_due_manual, updated_by,
                                    occurrence_count, occurrence_dates, deleted_at
                             FROM audit_ledger
-                            WHERE project_id = ? AND level = ? AND fingerprint = ?
-                            ORDER BY id DESC
+                            WHERE project_id = ? AND fingerprint = ?
+                            ORDER BY CASE WHEN deleted_at IS NOT NULL THEN 0 ELSE 1 END ASC, id DESC
                             LIMIT 1
                             """,
-                            (pid, level, fp),
+                            (pid, fp),
                         ).fetchone()
 
                         if existing is not None:
@@ -2219,19 +2255,20 @@ class PlatformDB:
                                         department = ?, owner = ?,
                                         dimension = CASE WHEN ? != '' THEN ? ELSE dimension END,
                                         item_name = CASE WHEN ? != '' THEN ? ELSE item_name END,
+                                        level = ?,
                                         detail = CASE WHEN detail = '' THEN ? ELSE detail END,
                                         planned_due_date = CASE WHEN ? = 0 THEN ? ELSE planned_due_date END
                                     WHERE id = ?
                                     """,
                                     (
                                         pname, app_name, app_name, git_url, git_url, branch, branch,
-                                        dept, owner, dim, dim, item_name, item_name, detail,
+                                        dept, owner, dim, dim, item_name, item_name, level, detail,
                                         1 if is_manual_due else 0, default_due,
                                         int(existing["id"]),
                                     ),
                                 )
                             else:
-                                # 新周次命中同一问题：单行合并，累加出现次数并追加出现日期，同时更新最新批次号
+                                # 新周次命中同一问题：单行合并，累加出现次数并追加出现日期，同时更新最新批次号与等级
                                 new_occ_count = int(existing["occurrence_count"] or 0) + 1
                                 new_occ_dates = self._merge_occurrence_dates(
                                     str(existing["occurrence_dates"] or existing["run_date"] or ""),
@@ -2248,6 +2285,7 @@ class PlatformDB:
                                         department = ?, owner = ?,
                                         dimension = CASE WHEN ? != '' THEN ? ELSE dimension END,
                                         item_name = CASE WHEN ? != '' THEN ? ELSE item_name END,
+                                        level = ?,
                                         detail = CASE WHEN detail = '' THEN ? ELSE detail END,
                                         occurrence_count = ?,
                                         occurrence_dates = ?,
@@ -2257,7 +2295,7 @@ class PlatformDB:
                                     (
                                         batch_key, run_date, run_id,
                                         pname, app_name, app_name, git_url, git_url, branch, branch,
-                                        dept, owner, dim, dim, item_name, item_name, detail,
+                                        dept, owner, dim, dim, item_name, item_name, level, detail,
                                         new_occ_count, new_occ_dates, now,
                                         int(existing["id"]),
                                     ),
