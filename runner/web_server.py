@@ -631,6 +631,8 @@ def _build_run_progress(date_str: str, run_id: str, data: dict,
         items.append({
             "project_id": pid,
             "project_name": p.get("project_name") or meta.get("project_name") or pid,
+            "app_name": str(meta.get("app_name") or "").strip(),
+            "app_code": str(meta.get("app_code") or "").strip(),
             "department": (p.get("department") or meta.get("department") or "").strip() or "未分组",
             "owner": p.get("owner") or meta.get("owner") or "",
             "state": "ok" if p.get("status") == "ok" else "error",
@@ -671,6 +673,8 @@ def _build_run_progress(date_str: str, run_id: str, data: dict,
         items.append({
             "project_id": pid,
             "project_name": meta.get("project_name") or pid,
+            "app_name": str(meta.get("app_name") or "").strip(),
+            "app_code": str(meta.get("app_code") or "").strip(),
             "department": (meta.get("department") or "").strip() or "未分组",
             "owner": meta.get("owner") or "",
             "state": "scanning" if is_scanning else "queued",
@@ -1312,7 +1316,8 @@ def _build_code_change_report(
         owner = str(p.get("owner") or "").strip()
         git_url = str(p.get("git_url") or "")
         proj_group = platform_db.extract_project_group(pname) or "未归属"
-        app_short = platform_db.derive_app_name(pname, git_url, pid) or pname
+        app_short = platform_db.derive_app_name(pname, git_url, pid, app_name=str(p.get("app_name") or "")) or pname
+        app_code = str(p.get("app_code") or "").strip()
         repo_dir = workdir / pid / "repo"
 
         current_loc = p.get("loc_total")
@@ -1356,6 +1361,8 @@ def _build_code_change_report(
             "project_id": pid,
             "project_name": pname,
             "project_group": proj_group,
+            "app_name": app_short,
+            "app_code": app_code,
             "app_short": app_short,
             "department": dept,
             "owner": owner,
@@ -1597,8 +1604,12 @@ def _collect_week_analyses(
             analysis["project_name"] = str(rec_copy.get("project_name") or pid)
             analysis["project_group"] = platform_db.extract_project_group(analysis["project_name"]) or "未归属"
             analysis["app_name"] = platform_db.derive_app_name(
-                analysis["project_name"], str(meta.get("git_url") or rec_copy.get("git_url") or ""), pid
+                analysis["project_name"],
+                str(meta.get("git_url") or rec_copy.get("git_url") or ""),
+                pid,
+                app_name=str(meta.get("app_name") or ""),
             )
+            analysis["app_code"] = str(meta.get("app_code") or "").strip()
             analysis["owner"] = str(rec_copy.get("owner") or "").strip() or "未指定"
             analysis["scan_date"] = d_str
             analysis["run_id"] = rid
@@ -2803,9 +2814,13 @@ def _build_overview(output_dir: Path, projects_csv: Path, checklist: dict,
         )
         code_metrics = _merge_project_code_metrics(meta, st, thresholds)
         exempted_cnt = exempted_counts.get(pid, 0)
+        pname = meta.get("project_name") or rec.get("project_name") or pid
+        git_url = str(meta.get("git_url") or rec.get("git_url") or "")
         rows.append({
             "project_id": pid,
-            "project_name": meta.get("project_name") or rec.get("project_name") or pid,
+            "project_name": pname,
+            "app_name": platform_db.derive_app_name(pname, git_url, pid, app_name=str(meta.get("app_name") or "")),
+            "app_code": str(meta.get("app_code") or "").strip(),
             "department": meta.get("department") or rec.get("department") or "",
             "owner": meta.get("owner") or rec.get("owner") or "",
             "tech_stack": meta.get("tech_stack") or "",
@@ -3559,7 +3574,7 @@ def _sync_runs_to_ledger(
             pname = str(meta.get("project_name") or rec.get("project_name") or pid)
             git_url = str(meta.get("git_url") or rec.get("git_url") or "")
             branch = str(meta.get("branch") or rec.get("branch") or "")
-            app_name = platform_db.derive_app_name(pname, git_url, pid)
+            app_name = platform_db.derive_app_name(pname, git_url, pid, app_name=str(meta.get("app_name") or ""))
             dept = str(meta.get("department") or rec.get("department") or "")
             owner = str(meta.get("owner") or rec.get("owner") or "")
             proj_weights, weights_key = _project_weights(meta, checklist)
@@ -3644,11 +3659,15 @@ def _enrich_ledger_repo_fields(items: list[dict], projects_csv: Path | None,
     for it in items:
         row = dict(it)
         meta = catalog.get(str(row.get("project_id") or ""), {})
+        if meta.get("project_name"):
+            row["project_name"] = str(meta["project_name"])
         if not row.get("git_url") and meta.get("git_url"):
             row["git_url"] = str(meta["git_url"])
         if not row.get("branch") and meta.get("branch"):
             row["branch"] = str(meta["branch"])
-        if not row.get("app_name"):
+        if meta.get("app_name"):
+            row["app_name"] = str(meta["app_name"])
+        elif not row.get("app_name"):
             row["app_name"] = platform_db.derive_app_name(
                 str(row.get("project_name") or ""),
                 str(row.get("git_url") or ""),
@@ -4238,7 +4257,7 @@ class AuditHandler(BaseHTTPRequestHandler):
                     continue
                 if q_f:
                     hay = " ".join(str(item.get(k) or "") for k in (
-                        "project_id", "project_name", "department", "owner", "git_url", "branch", "tech_stack", "git_health_reason"
+                        "project_id", "project_name", "app_name", "app_code", "department", "owner", "git_url", "branch", "tech_stack", "git_health_reason"
                     )).lower()
                     if q_f not in hay:
                         continue

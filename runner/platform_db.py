@@ -46,6 +46,8 @@ VALID_PROJECT_STATUSES = ("在研", "停用", "归档")
 PROJECT_CSV_FIELDS = (
     "project_id",
     "project_name",
+    "app_name",
+    "app_code",
     "department",
     "owner",
     "vcs_type",
@@ -468,6 +470,8 @@ class PlatformDB:
                 CREATE TABLE IF NOT EXISTS projects (
                     project_id TEXT PRIMARY KEY,
                     project_name TEXT NOT NULL DEFAULT '',
+                    app_name TEXT NOT NULL DEFAULT '',
+                    app_code TEXT NOT NULL DEFAULT '',
                     department TEXT NOT NULL DEFAULT '',
                     owner TEXT NOT NULL DEFAULT '',
                     git_url TEXT NOT NULL DEFAULT '',
@@ -597,9 +601,12 @@ class PlatformDB:
                 );
                 """
             )
-            # 兼容已有数据库：为 projects 表补齐 VCS 类型、连通性巡检及近 7 天代码修改量字段
+            # 兼容已有数据库：为 projects 表补齐应用名称/应用标识、VCS 类型、连通性巡检及近 7 天代码修改量字段
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()}
+            added_app_cols = ("app_name" not in cols) or ("app_code" not in cols)
             for col_name, col_def in (
+                ("app_name", "TEXT NOT NULL DEFAULT ''"),
+                ("app_code", "TEXT NOT NULL DEFAULT ''"),
                 ("vcs_type", "TEXT NOT NULL DEFAULT 'git'"),
                 ("git_check_ok", "INTEGER"),
                 ("git_check_error", "TEXT NOT NULL DEFAULT ''"),
@@ -611,6 +618,22 @@ class PlatformDB:
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE projects ADD COLUMN {col_name} {col_def}")
+            if added_app_cols:
+                # 首次升级时，将备注中的「应用 / 应用标识」迁移到独立字段，并将「项目名 / 仓库名」规范为纯项目名
+                legacy_rows = conn.execute(
+                    "SELECT project_id, project_name, app_name, app_code, git_url, notes FROM projects"
+                ).fetchall()
+                for lr in legacy_rows:
+                    if (lr["app_name"] or "").strip() or (lr["app_code"] or "").strip():
+                        continue
+                    old_pname = str(lr["project_name"] or "").strip()
+                    p_app, p_code, p_src_proj = parse_app_meta_from_notes(str(lr["notes"] or ""))
+                    new_pname = p_src_proj or extract_project_group(old_pname) or old_pname
+                    new_app = p_app or derive_app_name(old_pname, str(lr["git_url"] or ""), str(lr["project_id"] or ""))
+                    conn.execute(
+                        "UPDATE projects SET project_name = ?, app_name = ?, app_code = ? WHERE project_id = ?",
+                        (new_pname, new_app, p_code, lr["project_id"]),
+                    )
             # 兼容已有数据库：为 audit_ledger 表补齐应用名、代码地址、分支、人工修改时限、出现次数/日期与删除墓碑字段
             ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_ledger)").fetchall()}
             added_manual_col = "planned_due_manual" not in ledger_cols
@@ -1101,7 +1124,11 @@ class PlatformDB:
             raise ValueError(f"状态必须是 {' / '.join(VALID_PROJECT_STATUSES)}")
         cleaned = {field: str(data.get(field) or "").strip() for field in PROJECT_CSV_FIELDS}
         cleaned["project_id"] = pid
-        cleaned["project_name"] = cleaned["project_name"] or pid
+        cleaned["project_name"] = cleaned["project_name"] or str(data.get("项目") or "").strip() or pid
+        cleaned["app_name"] = cleaned["app_name"] or str(data.get("应用名称") or "").strip()
+        cleaned["app_code"] = cleaned["app_code"] or str(data.get("应用标识") or "").strip()
+        cleaned["department"] = cleaned["department"] or str(data.get("业务板块") or "").strip()
+        cleaned["owner"] = cleaned["owner"] or str(data.get("项目经理") or "").strip()
         cleaned["vcs_type"] = vcs_type
         cleaned["git_url"] = git_url
         cleaned["branch"] = branch
@@ -1150,6 +1177,8 @@ class PlatformDB:
                     vals = [
                         pid,
                         str(row.get("project_name") or pid).strip(),
+                        str(row.get("app_name") or "").strip(),
+                        str(row.get("app_code") or "").strip(),
                         str(row.get("department") or "").strip(),
                         str(row.get("owner") or "").strip(),
                         vcs_type,
@@ -1169,10 +1198,10 @@ class PlatformDB:
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO projects (
-                            project_id, project_name, department, owner, vcs_type, git_url, branch, status,
+                            project_id, project_name, app_name, app_code, department, owner, vcs_type, git_url, branch, status,
                             tech_stack, project_type, core_flows, scope_out, materials_dir, weights, notes,
                             created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         vals,
                     )
@@ -1212,7 +1241,7 @@ class PlatformDB:
                 conn.execute(
                     """
                     UPDATE projects
-                    SET project_name=?, department=?, owner=?, vcs_type=?, git_url=?, branch=?, status=?,
+                    SET project_name=?, app_name=?, app_code=?, department=?, owner=?, vcs_type=?, git_url=?, branch=?, status=?,
                         tech_stack=?, project_type=?, core_flows=?, scope_out=?, materials_dir=?,
                         weights=?, notes=?, updated_at=?,
                         git_check_ok=CASE WHEN ? THEN NULL ELSE git_check_ok END,
@@ -1220,7 +1249,8 @@ class PlatformDB:
                     WHERE project_id=?
                     """,
                     (
-                        cleaned["project_name"], cleaned["department"], cleaned["owner"],
+                        cleaned["project_name"], cleaned["app_name"], cleaned["app_code"],
+                        cleaned["department"], cleaned["owner"],
                         cleaned["vcs_type"], cleaned["git_url"], cleaned["branch"], cleaned["status"],
                         cleaned["tech_stack"], cleaned["project_type"], cleaned["core_flows"],
                         cleaned["scope_out"], cleaned["materials_dir"], cleaned["weights"],
@@ -1233,13 +1263,14 @@ class PlatformDB:
                 conn.execute(
                     """
                     INSERT INTO projects (
-                        project_id, project_name, department, owner, vcs_type, git_url, branch, status,
+                        project_id, project_name, app_name, app_code, department, owner, vcs_type, git_url, branch, status,
                         tech_stack, project_type, core_flows, scope_out, materials_dir, weights, notes,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        cleaned["project_id"], cleaned["project_name"], cleaned["department"],
+                        cleaned["project_id"], cleaned["project_name"], cleaned["app_name"], cleaned["app_code"],
+                        cleaned["department"],
                         cleaned["owner"], cleaned["vcs_type"], cleaned["git_url"], cleaned["branch"], cleaned["status"],
                         cleaned["tech_stack"], cleaned["project_type"], cleaned["core_flows"],
                         cleaned["scope_out"], cleaned["materials_dir"], cleaned["weights"],
@@ -1524,13 +1555,14 @@ class PlatformDB:
                     conn.execute(
                         """
                         UPDATE projects
-                        SET project_name=?, department=?, owner=?, vcs_type=?, git_url=?, branch=?, status=?,
+                        SET project_name=?, app_name=?, app_code=?, department=?, owner=?, vcs_type=?, git_url=?, branch=?, status=?,
                             tech_stack=?, project_type=?, core_flows=?, scope_out=?, materials_dir=?,
                             weights=?, notes=?, updated_at=?
                         WHERE project_id=?
                         """,
                         (
-                            cleaned["project_name"], cleaned["department"], cleaned["owner"],
+                            cleaned["project_name"], cleaned["app_name"], cleaned["app_code"],
+                            cleaned["department"], cleaned["owner"],
                             cleaned["vcs_type"], cleaned["git_url"], cleaned["branch"], cleaned["status"],
                             cleaned["tech_stack"], cleaned["project_type"], cleaned["core_flows"],
                             cleaned["scope_out"], cleaned["materials_dir"], cleaned["weights"],
@@ -1542,13 +1574,14 @@ class PlatformDB:
                     conn.execute(
                         """
                         INSERT INTO projects (
-                            project_id, project_name, department, owner, vcs_type, git_url, branch, status,
+                            project_id, project_name, app_name, app_code, department, owner, vcs_type, git_url, branch, status,
                             tech_stack, project_type, core_flows, scope_out, materials_dir, weights, notes,
                             created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            cleaned["project_id"], cleaned["project_name"], cleaned["department"],
+                            cleaned["project_id"], cleaned["project_name"], cleaned["app_name"], cleaned["app_code"],
+                            cleaned["department"],
                             cleaned["owner"], cleaned["vcs_type"], cleaned["git_url"], cleaned["branch"], cleaned["status"],
                             cleaned["tech_stack"], cleaned["project_type"], cleaned["core_flows"],
                             cleaned["scope_out"], cleaned["materials_dir"], cleaned["weights"],
@@ -2802,6 +2835,26 @@ def normalize_ledger_date(raw: object) -> str:
     return ""
 
 
+_NOTES_APP_RE = re.compile(r"应用[:：]\s*(.+?)(?=\s+应用标识[:：]|\s*[|;；]|$)")
+_NOTES_CODE_RE = re.compile(r"应用标识[:：]\s*([^\s|;；]+)")
+_NOTES_SRC_PROJ_RE = re.compile(r"来源项目[:：]\s*([^|;；]+)")
+
+
+def parse_app_meta_from_notes(notes: str) -> tuple[str, str, str]:
+    """从历史备注中提取 (应用名称, 应用标识, 来源项目)。"""
+    raw = str(notes or "").strip()
+    if not raw:
+        return "", "", ""
+    m_app = _NOTES_APP_RE.search(raw)
+    m_code = _NOTES_CODE_RE.search(raw)
+    m_proj = _NOTES_SRC_PROJ_RE.search(raw)
+    return (
+        m_app.group(1).strip() if m_app else "",
+        m_code.group(1).strip() if m_code else "",
+        m_proj.group(1).strip() if m_proj else "",
+    )
+
+
 def extract_project_group(project_name: str) -> str:
     """从「项目名 / 应用名」提取 `/` 前面的项目名称；无 `/` 时回退为完整名称。"""
     pname = str(project_name or "").strip()
@@ -2814,8 +2867,11 @@ def extract_project_group(project_name: str) -> str:
     return pname
 
 
-def derive_app_name(project_name: str, git_url: str = "", project_id: str = "") -> str:
-    """从「项目名 / 应用名」或仓库地址推导应用名，便于研发人员一眼定位具体代码仓库。"""
+def derive_app_name(project_name: str, git_url: str = "", project_id: str = "", app_name: str = "") -> str:
+    """优先使用显式填写的应用名称，缺失时再从「项目名 / 应用名」或仓库地址推导。"""
+    explicit = str(app_name or "").strip()
+    if explicit:
+        return explicit
     pname = str(project_name or "").strip()
     if "/" in pname:
         right = pname.rsplit("/", 1)[1].strip()

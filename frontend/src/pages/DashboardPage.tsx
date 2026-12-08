@@ -26,6 +26,10 @@ function extractProjectGroup(projectName?: string): string {
   return raw;
 }
 
+function getAppDisplayName(r: ProjectRow): string {
+  return (r.app_name || "").trim() || r.project_name || r.project_id;
+}
+
 interface Props {
   data: OverviewResponse | null;
   loading: boolean;
@@ -87,11 +91,21 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
           (!p0Only || (r.P0 || 0) > 0) &&
           (!p1Only || (r.P1 || 0) > 0) &&
           (!staleOnly || r.stale_level === "warning" || r.stale_level === "critical") &&
-          (!q || `${r.project_name} ${r.project_id} ${r.department} ${r.owner} ${r.tech_stack}`.toLowerCase().includes(q))
+          (!q || `${r.app_name || ""} ${r.app_code || ""} ${r.project_name} ${r.project_id} ${r.department} ${r.owner} ${r.tech_stack}`.toLowerCase().includes(q))
       )
       .sort((a, b) => {
-        const av = sortKey === "project_group" ? extractProjectGroup(a.project_name) : a[sortKey];
-        const bv = sortKey === "project_group" ? extractProjectGroup(b.project_name) : b[sortKey];
+        const av =
+          sortKey === "project_group"
+            ? extractProjectGroup(a.project_name)
+            : sortKey === "app_name"
+              ? getAppDisplayName(a)
+              : a[sortKey];
+        const bv =
+          sortKey === "project_group"
+            ? extractProjectGroup(b.project_name)
+            : sortKey === "app_name"
+              ? getAppDisplayName(b)
+              : b[sortKey];
         if (av == null && bv == null) return 0;
         if (av == null) return 1;
         if (bv == null) return -1;
@@ -307,14 +321,14 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
       filename = `audit_dashboard_managers_${dateTag}.csv`;
     } else {
       const header = [
-        "应用ID", "应用名称", "项目", "板块", "项目经理", "总评分", "较上次", "档位",
+        "应用ID", "应用名称", "应用标识", "项目", "板块", "项目经理", "总评分", "较上次", "档位",
         "安全评分", "覆盖率", "P0", "P1", "P2", "P3", "代码行数(LOC)", "最后提交时间", "未维护天数", "最近扫描日期", "提交",
       ];
       lines = [
         header.join(","),
         ...filtered.map((r) =>
           [
-            r.project_id, r.project_name, extractProjectGroup(r.project_name), r.department, r.owner,
+            r.project_id, getAppDisplayName(r), r.app_code || "", extractProjectGroup(r.project_name), r.department, r.owner,
             r.total ?? "", r.delta_total ?? "", r.grade,
             r.security ?? "", r.coverage != null ? `${Math.round(r.coverage * 100)}%` : "",
             r.P0, r.P1, r.P2, r.P3,
@@ -338,7 +352,7 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
     if (sortKey === k) setSortAsc(!sortAsc);
     else {
       setSortKey(k);
-      setSortAsc(k === "project_name" || k === "project_group" || k === "department");
+      setSortAsc(k === "app_name" || k === "project_name" || k === "project_group" || k === "department");
     }
   };
 
@@ -821,10 +835,10 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
             ))}
           </select>
           <input
-            placeholder="搜索应用名 / 项目 / ID / 项目经理 / 技术栈"
+            placeholder="搜索应用名 / 应用标识 / 项目 / ID / 项目经理 / 技术栈"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            style={{ minWidth: 240 }}
+            style={{ minWidth: 260 }}
           />
           <button
             type="button"
@@ -854,8 +868,8 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
           <table>
             <thead>
               <tr>
-                <th className="sortable" onClick={() => toggleSort("project_name")}>
-                  应用 {sortKey === "project_name" ? (sortAsc ? "▲" : "▼") : ""}
+                <th className="sortable" onClick={() => toggleSort("app_name")}>
+                  应用 {sortKey === "app_name" ? (sortAsc ? "▲" : "▼") : ""}
                 </th>
                 <th className="sortable" onClick={() => toggleSort("project_group")}>
                   项目 {sortKey === "project_group" ? (sortAsc ? "▲" : "▼") : ""}
@@ -902,9 +916,10 @@ export function DashboardPage({ data, loading, onOpenReport }: Props) {
                     onClick={() => canOpen && r.date && r.run_id && onOpenReport(r.date, r.run_id, r.project_id)}
                   >
                     <td>
-                      <div style={{ fontWeight: 600 }}>{r.project_name}</div>
+                      <div style={{ fontWeight: 600 }}>{getAppDisplayName(r)}</div>
                       <div className="muted" style={{ fontSize: 12 }}>
-                        {r.project_id}
+                        {r.app_code || r.project_id}
+                        {r.app_code && r.app_code !== r.project_id ? ` · ${r.project_id}` : ""}
                       </div>
                     </td>
                     <td>{extractProjectGroup(r.project_name) || "—"}</td>

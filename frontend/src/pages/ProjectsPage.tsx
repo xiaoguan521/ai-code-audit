@@ -39,7 +39,7 @@ interface Props {
   onScanStarted?: (taskId: string) => void;
 }
 
-type SortKey = "default" | "name" | "department" | "loc" | "weekly_churn" | "stale";
+type SortKey = "default" | "app_name" | "name" | "department" | "loc" | "weekly_churn" | "stale";
 type SortDir = "asc" | "desc";
 
 interface ToastItem {
@@ -61,6 +61,8 @@ interface ConfirmState {
 const EMPTY_FORM: Partial<CatalogProject> = {
   project_id: "",
   project_name: "",
+  app_name: "",
+  app_code: "",
   department: "",
   owner: "",
   vcs_type: "git",
@@ -170,6 +172,8 @@ function buildProjectsCsv(list: CatalogProject[]): string {
   const header = [
     "project_id",
     "project_name",
+    "app_name",
+    "app_code",
     "department",
     "owner",
     "vcs_type",
@@ -206,6 +210,8 @@ function buildProjectsCsv(list: CatalogProject[]): string {
       return [
         p.project_id,
         p.project_name,
+        p.app_name || "",
+        p.app_code || "",
         p.department,
         p.owner,
         p.vcs_type || "git",
@@ -410,7 +416,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
       if (gitHealthFilter && (p.git_health || "unknown") !== gitHealthFilter) return false;
       if (
         q &&
-        !`${p.project_id} ${p.project_name} ${p.department} ${p.owner} ${p.git_url} ${p.branch} ${p.tech_stack} ${p.git_health_reason || ""}`
+        !`${p.project_id} ${p.project_name} ${p.app_name || ""} ${p.app_code || ""} ${p.department} ${p.owner} ${p.git_url} ${p.branch} ${p.tech_stack} ${p.git_health_reason || ""}`
           .toLowerCase()
           .includes(q)
       ) {
@@ -422,6 +428,9 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
     if (sortKey === "default") return list;
     const factor = sortDir === "asc" ? 1 : -1;
     return [...list].sort((a, b) => {
+      if (sortKey === "app_name") {
+        return factor * (a.app_name || a.project_name || a.project_id).localeCompare(b.app_name || b.project_name || b.project_id, "zh-Hans-CN");
+      }
       if (sortKey === "name") {
         return factor * (a.project_name || a.project_id).localeCompare(b.project_name || b.project_id, "zh-Hans-CN");
       }
@@ -492,7 +501,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
   const toggleSort = (key: Exclude<SortKey, "default">) => {
     if (sortKey !== key) {
       setSortKey(key);
-      setSortDir(key === "name" || key === "department" ? "asc" : "desc");
+      setSortDir(key === "app_name" || key === "name" || key === "department" ? "asc" : "desc");
     } else if (sortDir === "desc") {
       setSortDir("asc");
     } else {
@@ -1107,7 +1116,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
             <option value="unknown">尚未校验</option>
           </select>
           <input
-            placeholder="搜索项目 ID / 名称 / 项目经理 / 仓库地址 / 分支 / 异常原因"
+            placeholder="搜索应用名 / 应用标识 / 项目 / ID / 项目经理 / 仓库地址 / 分支"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             style={{ minWidth: 220, flex: "1 1 220px", maxWidth: 340 }}
@@ -1237,6 +1246,9 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                     />
                   </th>
                 )}
+                <th className="sortable" onClick={() => toggleSort("app_name")}>
+                  应用名称 / 标识{sortArrow("app_name")}
+                </th>
                 <th className="sortable" onClick={() => toggleSort("name")}>
                   项目{sortArrow("name")}
                 </th>
@@ -1274,7 +1286,22 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                         />
                       </td>
                     )}
-                    <td style={{ minWidth: 180, maxWidth: 260 }}>
+                    <td style={{ minWidth: 165, maxWidth: 230 }}>
+                      <div
+                        style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                        title={p.app_name || "—"}
+                      >
+                        {p.app_name || "—"}
+                      </div>
+                      <div
+                        className="muted"
+                        style={{ fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                        title={p.app_code || ""}
+                      >
+                        {p.app_code || "—"}
+                      </div>
+                    </td>
+                    <td style={{ minWidth: 165, maxWidth: 230 }}>
                       <div
                         style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                         title={p.project_name}
@@ -1498,7 +1525,7 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
               })}
               {pagedProjects.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 10 : 9} className="muted" style={{ textAlign: "center", padding: 28 }}>
+                  <td colSpan={isAdmin ? 11 : 10} className="muted" style={{ textAlign: "center", padding: 28 }}>
                     没有符合条件的项目
                     {hasActiveFilters && (
                       <button
@@ -1731,12 +1758,28 @@ export function ProjectsPage({ currentUser, focusProjectId, onFocusConsumed, onO
                 <span className="muted">项目名称 *</span>
                 <input
                   value={form.project_name || ""}
-                  placeholder="例如 订单中心"
+                  placeholder="例如 资源管理工具研发项目"
                   onChange={(e) => {
                     setNameTouched(true);
                     setForm({ ...form, project_name: e.target.value });
                   }}
                   required
+                />
+              </label>
+              <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
+                <span className="muted">应用名称</span>
+                <input
+                  value={form.app_name || ""}
+                  placeholder="例如 预览 / 邮箱-前端"
+                  onChange={(e) => setForm({ ...form, app_name: e.target.value })}
+                />
+              </label>
+              <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
+                <span className="muted">应用标识</span>
+                <input
+                  value={form.app_code || ""}
+                  placeholder="例如 bbBrowserWindow-pc-pt"
+                  onChange={(e) => setForm({ ...form, app_code: e.target.value })}
                 />
               </label>
               <label style={{ display: "grid", gap: 4, fontSize: 12 }}>

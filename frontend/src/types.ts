@@ -77,6 +77,8 @@ export interface GitProbeResult {
 export interface ProjectRow {
   project_id: string;
   project_name: string;
+  app_name?: string;
+  app_code?: string;
   department: string;
   owner: string;
   tech_stack: string;
@@ -274,6 +276,8 @@ export interface ReportResponse {
 export interface CatalogProject {
   project_id: string;
   project_name: string;
+  app_name?: string;
+  app_code?: string;
   department: string;
   owner: string;
   vcs_type?: "git" | "svn";
