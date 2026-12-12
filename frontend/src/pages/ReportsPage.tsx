@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, Download, FileText, Link2, Printer, RefreshCw, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Download, FileArchive, FileText, Link2, Printer, RefreshCw, ShieldCheck } from "lucide-react";
 import { api } from "../api";
-import type { AuthUser, IssueTriageStatus, ReportIssue, ReportResponse, RunDetailResponse, RunSummary } from "../types";
+import type { AuthUser, BatchExportOptionsResponse, IssueTriageStatus, ReportIssue, ReportResponse, RunDetailResponse, RunSummary } from "../types";
 import {
   downloadBlob,
   downloadMarkdown,
@@ -21,6 +21,17 @@ const TRIAGE_META: Record<IssueTriageStatus, { label: string; color: string }> =
 function csvCell(v: string): string {
   const s = String(v ?? "");
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function extractProjectGroup(projectName?: string): string {
+  const raw = (projectName || "").trim();
+  if (!raw) return "";
+  const idx = raw.indexOf("/");
+  if (idx >= 0) {
+    const before = raw.slice(0, idx).trim();
+    if (before) return before;
+  }
+  return raw;
 }
 
 function getIsoWeekFromDate(dateStr?: string): string {
@@ -79,6 +90,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
   const [weeklyRefreshKey, setWeeklyRefreshKey] = useState(0);
   const [triageFilter, setTriageFilter] = useState("");
   const [issueQuery, setIssueQuery] = useState("");
+  const [selectedProjectGroup, setSelectedProjectGroup] = useState("");
   const [projectSearch, setProjectSearch] = useState("");
   const [tab, setTab] = useState<"markdown" | "issues">("markdown");
 
@@ -87,6 +99,21 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
   const [triageStatusInput, setTriageStatusInput] = useState<IssueTriageStatus>("planned");
   const [triageReasonInput, setTriageReasonInput] = useState("");
   const [triageBusy, setTriageBusy] = useState(false);
+
+  // 按项目批量导出 ZIP 弹窗
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [batchScope, setBatchScope] = useState<"batch" | "latest">("batch");
+  const [batchFormat, setBatchFormat] = useState<"docx" | "md">("docx");
+  const [batchLevel, setBatchLevel] = useState<"" | "P0" | "P1" | "P2_P3">("");
+  const [batchOptions, setBatchOptions] = useState<BatchExportOptionsResponse | null>(null);
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [batchExporting, setBatchExporting] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [batchDeptFilter, setBatchDeptFilter] = useState("");
+  const [batchProjectFilter, setBatchProjectFilter] = useState("");
+  const [batchSearch, setBatchSearch] = useState("");
+  const [batchSelectedPids, setBatchSelectedPids] = useState<Set<string>>(new Set());
+  const [batchExpandedGroups, setBatchExpandedGroups] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     if (initialTarget) {
@@ -147,7 +174,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
     if (!date || !runId) return;
     if (isFilteredReportMode) {
       const pidParam = target && target !== "_summary" ? target : "";
-      const qParam = pidParam ? "" : projectSearch.trim();
+      const qParam = pidParam ? "" : (projectSearch.trim() || selectedProjectGroup);
       api
         .filteredBatchReport(date, runId, {
           level: reportLevel,
@@ -169,7 +196,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
         setReport(null);
         setError(err instanceof Error ? err.message : "加载报告失败");
       });
-  }, [date, runId, target, reportLevel, projectSearch, isFilteredReportMode, isWeeklySummaryMode, weeklyPeriod, weeklyRefreshKey]);
+  }, [date, runId, target, reportLevel, projectSearch, selectedProjectGroup, isFilteredReportMode, isWeeklySummaryMode, weeklyPeriod, weeklyRefreshKey]);
 
   const { html, toc } = useMemo(() => {
     if (!report?.markdown) return { html: "", toc: [] as TocItem[] };
@@ -229,13 +256,173 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
   };
 
   const okProjects = (runDetail?.projects ?? []).filter((p) => p.status === "ok");
+  const projectGroups = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of okProjects) {
+      const grp = extractProjectGroup(p.project_name) || "未归属";
+      counts.set(grp, (counts.get(grp) || 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0], "zh-Hans-CN"));
+  }, [okProjects]);
+
   const visibleProjects = useMemo(() => {
     const q = projectSearch.trim().toLowerCase();
-    if (!q) return okProjects;
-    return okProjects.filter((p) =>
-      `${p.project_name || ""} ${p.project_id} ${p.department || ""}`.toLowerCase().includes(q)
-    );
-  }, [okProjects, projectSearch]);
+    return okProjects.filter((p) => {
+      if (selectedProjectGroup && (extractProjectGroup(p.project_name) || "未归属") !== selectedProjectGroup) {
+        return false;
+      }
+      if (
+        q &&
+        !`${p.project_name || ""} ${p.app_name || ""} ${p.app_code || ""} ${p.project_id} ${p.department || ""}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [okProjects, selectedProjectGroup, projectSearch]);
+
+  // 打开弹窗或切换范围时拉取可导出的项目分组清单
+  useEffect(() => {
+    if (!batchModalOpen) return;
+    if (batchScope === "batch" && (!date || !runId)) {
+      setBatchOptions(null);
+      setBatchError("请先选择一个扫描批次，或切换到「跨批次取最新报告」");
+      return;
+    }
+    let cancelled = false;
+    setBatchLoading(true);
+    setBatchError(null);
+    api
+      .batchExportReportOptions({
+        scope: batchScope,
+        date: batchScope === "batch" ? date : undefined,
+        run_id: batchScope === "batch" ? runId : undefined,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setBatchOptions(res);
+        // 若主页面已通过项目下拉框选中了某个项目，自动预勾选该项目下的全部应用
+        const preselected = new Set<string>();
+        if (selectedProjectGroup) {
+          const hit = res.projects.find((g) => g.project_group === selectedProjectGroup);
+          if (hit) {
+            for (const a of hit.apps) preselected.add(a.project_id);
+          }
+        }
+        setBatchSelectedPids(preselected);
+        setBatchExpandedGroups(new Set());
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setBatchOptions(null);
+        setBatchError(err instanceof Error ? err.message : "加载可导出项目清单失败");
+      })
+      .finally(() => {
+        if (!cancelled) setBatchLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [batchModalOpen, batchScope, date, runId, selectedProjectGroup]);
+
+  const batchDepts = useMemo(() => {
+    const s = new Set<string>();
+    for (const g of batchOptions?.projects ?? []) {
+      for (const d of g.departments) if (d) s.add(d);
+    }
+    return [...s].sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
+  }, [batchOptions]);
+
+  const filteredBatchGroups = useMemo(() => {
+    const groups = batchOptions?.projects ?? [];
+    const q = batchSearch.trim().toLowerCase();
+    return groups.filter((g) => {
+      if (batchDeptFilter && !g.departments.includes(batchDeptFilter)) return false;
+      if (batchProjectFilter && g.project_group !== batchProjectFilter) return false;
+      if (!q) return true;
+      const grpHay = `${g.project_group} ${g.departments.join(" ")} ${g.owners.join(" ")}`.toLowerCase();
+      if (grpHay.includes(q)) return true;
+      return g.apps.some((a) =>
+        `${a.app_name} ${a.app_code} ${a.project_id} ${a.department} ${a.owner}`.toLowerCase().includes(q)
+      );
+    });
+  }, [batchOptions, batchDeptFilter, batchProjectFilter, batchSearch]);
+
+  const batchSelectedGroupCount = useMemo(() => {
+    const groups = batchOptions?.projects ?? [];
+    let cnt = 0;
+    for (const g of groups) {
+      if (g.apps.some((a) => batchSelectedPids.has(a.project_id))) cnt += 1;
+    }
+    return cnt;
+  }, [batchOptions, batchSelectedPids]);
+
+  const openBatchExportModal = () => {
+    setBatchScope(date && runId ? "batch" : "latest");
+    setBatchLevel(reportLevel);
+    setBatchDeptFilter("");
+    setBatchProjectFilter(selectedProjectGroup || "");
+    setBatchSearch("");
+    setBatchError(null);
+    setBatchModalOpen(true);
+  };
+
+  const toggleBatchGroup = (pids: string[]) => {
+    setBatchSelectedPids((prev) => {
+      const next = new Set(prev);
+      const allSelected = pids.length > 0 && pids.every((id) => next.has(id));
+      for (const id of pids) {
+        if (allSelected) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const toggleBatchApp = (pid: string) => {
+    setBatchSelectedPids((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+  };
+
+  const selectAllVisibleBatch = () => {
+    setBatchSelectedPids((prev) => {
+      const next = new Set(prev);
+      for (const g of filteredBatchGroups) {
+        for (const a of g.apps) next.add(a.project_id);
+      }
+      return next;
+    });
+  };
+
+  const handleRunBatchExport = async () => {
+    if (batchSelectedPids.size === 0) {
+      setBatchError("请至少勾选一个项目或应用");
+      return;
+    }
+    setBatchExporting(true);
+    setBatchError(null);
+    try {
+      await api.downloadBatchExportZip({
+        scope: batchScope,
+        date: batchScope === "batch" ? date : undefined,
+        run_id: batchScope === "batch" ? runId : undefined,
+        project_ids: [...batchSelectedPids],
+        format: batchFormat,
+        level: batchLevel || undefined,
+      });
+      setBatchModalOpen(false);
+    } catch (err) {
+      setBatchError(err instanceof Error ? err.message : "批量导出 ZIP 失败");
+    } finally {
+      setBatchExporting(false);
+    }
+  };
 
   const targetOrder = useMemo(
     () => (isAdmin ? ["_summary", ...visibleProjects.map((p) => p.project_id)] : visibleProjects.map((p) => p.project_id)),
@@ -295,7 +482,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
         await api.downloadFilteredBatchReportDocx(date, runId, {
           level: reportLevel,
           project_id: pidParam || undefined,
-          q: pidParam ? undefined : projectSearch.trim() || undefined,
+          q: pidParam ? undefined : (projectSearch.trim() || selectedProjectGroup) || undefined,
         });
       } else if (target) {
         await api.downloadReportDocx(date, runId, target, refresh);
@@ -389,6 +576,7 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
               const [d, r] = e.target.value.split("/");
               setDate(d || "");
               setRunId(r || "");
+              setSelectedProjectGroup("");
               setTarget(isAdmin ? "_summary" : "");
             }}
           >
@@ -400,8 +588,32 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
             ))}
           </select>
 
+          <select
+            value={selectedProjectGroup}
+            onChange={(e) => {
+              const grp = e.target.value;
+              setSelectedProjectGroup(grp);
+              if (grp && target && target !== "_summary" && target !== "_weekly_summary") {
+                const cur = okProjects.find((p) => p.project_id === target);
+                if (!cur || (extractProjectGroup(cur.project_name) || "未归属") !== grp) {
+                  const firstInGrp = okProjects.find((p) => (extractProjectGroup(p.project_name) || "未归属") === grp);
+                  if (firstInGrp) setTarget(firstInGrp.project_id);
+                }
+              }
+            }}
+            style={{ maxWidth: 210 }}
+            title="按所属项目筛选报告"
+          >
+            <option value="">全部项目 ({projectGroups.length})</option>
+            {projectGroups.map(([grp, cnt]) => (
+              <option key={grp} value={grp}>
+                {grp} ({cnt})
+              </option>
+            ))}
+          </select>
+
           <input
-            placeholder="按项目名称 / ID 筛选…"
+            placeholder="按应用名 / 标识 / ID 筛选…"
             value={projectSearch}
             onChange={(e) => setProjectSearch(e.target.value)}
             style={{ width: 170 }}
@@ -418,7 +630,8 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
             {!isAdmin && !isFilteredReportMode && visibleProjects.length === 0 && <option value="">暂无可阅读报告</option>}
             {visibleProjects.map((p) => (
               <option key={p.project_id} value={p.project_id}>
-                {p.project_name || p.project_id} ({p.project_id})
+                {p.project_name || p.project_id}
+                {p.app_name && p.app_name !== p.project_name ? ` / ${p.app_name}` : ""} ({p.app_code || p.project_id})
               </option>
             ))}
           </select>
@@ -512,6 +725,14 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
               )}
             </>
           )}
+
+          <button
+            className="btn"
+            onClick={openBatchExportModal}
+            title="按所属项目多选批量打包导出 ZIP（支持当前批次或跨批次取最新报告）"
+          >
+            <FileArchive size={14} /> 按项目批量导出 (.zip)
+          </button>
 
           <button className="btn" onClick={handleCopyLink} title="复制当前报告直达链接">
             {copied ? <Check size={14} /> : <Link2 size={14} />} {copied ? "已复制" : "复制链接"}
@@ -883,6 +1104,335 @@ export function ReportsPage({ currentUser, initialTarget, onTargetChange }: Prop
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* 按项目批量导出 ZIP 弹窗 */}
+      {batchModalOpen && (
+        <div className="modal-backdrop" onClick={() => !batchExporting && setBatchModalOpen(false)}>
+          <div
+            className="modal-dialog"
+            style={{ width: "min(680px, 95vw)", maxHeight: "88vh", display: "flex", flexDirection: "column", gap: 12 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="card-title" style={{ marginBottom: 0 }}>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <FileArchive size={16} /> 按项目批量导出报告 (.zip)
+              </span>
+              <button type="button" className="btn" disabled={batchExporting} onClick={() => setBatchModalOpen(false)}>
+                关闭
+              </button>
+            </div>
+
+            <div className="muted" style={{ fontSize: 12 }}>
+              按「所属项目」分文件夹打包，每个应用生成独立报告文件（不额外合并汇总文档）。
+            </div>
+
+            <div style={{ display: "grid", gap: 10, padding: "10px 12px", borderRadius: 8, background: "var(--bg-2)", border: "1px solid var(--border)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 12.5 }}>
+                <span className="muted" style={{ minWidth: 64 }}>报告范围：</span>
+                <div className="weekday-group">
+                  <button
+                    type="button"
+                    className={`weekday-btn ${batchScope === "batch" ? "active" : ""}`}
+                    disabled={batchExporting}
+                    onClick={() => setBatchScope("batch")}
+                  >
+                    当前批次{date ? ` (${date})` : ""}
+                  </button>
+                  <button
+                    type="button"
+                    className={`weekday-btn ${batchScope === "latest" ? "active" : ""}`}
+                    disabled={batchExporting}
+                    onClick={() => setBatchScope("latest")}
+                  >
+                    跨批次最新报告
+                  </button>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap", fontSize: 12.5 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span className="muted" style={{ minWidth: 64 }}>报告内容：</span>
+                  <div className="weekday-group">
+                    {(
+                      [
+                        ["", "完整报告"],
+                        ["P0", "仅 P0"],
+                        ["P1", "仅 P1"],
+                        ["P2_P3", "仅 P2/P3"],
+                      ] as const
+                    ).map(([val, label]) => (
+                      <button
+                        key={val || "full"}
+                        type="button"
+                        className={`weekday-btn ${batchLevel === val ? "active" : ""}`}
+                        disabled={batchExporting}
+                        onClick={() => setBatchLevel(val)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span className="muted">文件格式：</span>
+                  <div className="weekday-group">
+                    <button
+                      type="button"
+                      className={`weekday-btn ${batchFormat === "docx" ? "active" : ""}`}
+                      disabled={batchExporting}
+                      onClick={() => setBatchFormat("docx")}
+                    >
+                      Word (.docx)
+                    </button>
+                    <button
+                      type="button"
+                      className={`weekday-btn ${batchFormat === "md" ? "active" : ""}`}
+                      disabled={batchExporting}
+                      onClick={() => setBatchFormat("md")}
+                    >
+                      Markdown (.md)
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {batchError && (
+              <div
+                style={{
+                  fontSize: 12.5,
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  border: "1px solid var(--critical)",
+                  color: "var(--critical)",
+                  background: "color-mix(in srgb, var(--critical) 8%, transparent)",
+                }}
+              >
+                {batchError}
+              </div>
+            )}
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <select
+                value={batchDeptFilter}
+                onChange={(e) => {
+                  setBatchDeptFilter(e.target.value);
+                  setBatchProjectFilter("");
+                }}
+                style={{ maxWidth: 150 }}
+                disabled={batchLoading}
+              >
+                <option value="">全部板块</option>
+                {batchDepts.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={batchProjectFilter}
+                onChange={(e) => {
+                  const grp = e.target.value;
+                  setBatchProjectFilter(grp);
+                  if (grp) {
+                    const hit = (batchOptions?.projects ?? []).find((g) => g.project_group === grp);
+                    if (hit) {
+                      setBatchSelectedPids((prev) => {
+                        const next = new Set(prev);
+                        for (const a of hit.apps) next.add(a.project_id);
+                        return next;
+                      });
+                    }
+                  }
+                }}
+                style={{ maxWidth: 210 }}
+                disabled={batchLoading}
+              >
+                <option value="">全部项目 ({(batchOptions?.projects ?? []).length})</option>
+                {(batchOptions?.projects ?? [])
+                  .filter((g) => !batchDeptFilter || g.departments.includes(batchDeptFilter))
+                  .map((g) => (
+                    <option key={g.project_group} value={g.project_group}>
+                      {g.project_group} ({g.app_count})
+                    </option>
+                  ))}
+              </select>
+              <input
+                placeholder="搜索项目 / 应用 / 经理…"
+                value={batchSearch}
+                onChange={(e) => setBatchSearch(e.target.value)}
+                style={{ flex: 1, minWidth: 160 }}
+              />
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "5px 9px", fontSize: 12 }}
+                disabled={batchLoading || filteredBatchGroups.length === 0}
+                onClick={selectAllVisibleBatch}
+              >
+                全选当前 ({filteredBatchGroups.length})
+              </button>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "5px 9px", fontSize: 12 }}
+                disabled={batchSelectedPids.size === 0}
+                onClick={() => setBatchSelectedPids(new Set())}
+              >
+                清空
+              </button>
+            </div>
+
+            <div
+              style={{
+                flex: 1,
+                minHeight: 200,
+                maxHeight: "42vh",
+                overflowY: "auto",
+                border: "1px solid var(--border)",
+                borderRadius: 8,
+                padding: 6,
+                display: "grid",
+                gap: 4,
+                alignContent: "start",
+              }}
+            >
+              {batchLoading ? (
+                <div className="muted" style={{ textAlign: "center", padding: 32, fontSize: 13 }}>
+                  正在加载可导出项目清单…
+                </div>
+              ) : filteredBatchGroups.length === 0 ? (
+                <div className="muted" style={{ textAlign: "center", padding: 32, fontSize: 13 }}>
+                  当前范围下暂无可导出的成功审查报告
+                </div>
+              ) : (
+                filteredBatchGroups.map((g) => {
+                  const pids = g.apps.map((a) => a.project_id);
+                  const selCount = pids.filter((id) => batchSelectedPids.has(id)).length;
+                  const allSel = selCount > 0 && selCount === pids.length;
+                  const someSel = selCount > 0 && selCount < pids.length;
+                  const expanded = batchExpandedGroups.has(g.project_group);
+                  return (
+                    <div
+                      key={g.project_group}
+                      style={{
+                        border: "1px solid var(--border)",
+                        borderRadius: 6,
+                        background: selCount > 0 ? "color-mix(in srgb, var(--accent) 5%, var(--bg-1))" : "var(--bg-1)",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          padding: "7px 10px",
+                          fontSize: 13,
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={allSel}
+                          ref={(el) => {
+                            if (el) el.indeterminate = someSel;
+                          }}
+                          onChange={() => toggleBatchGroup(pids)}
+                        />
+                        <div
+                          style={{ flex: 1, minWidth: 0, cursor: "pointer" }}
+                          onClick={() => toggleBatchGroup(pids)}
+                        >
+                          <div style={{ fontWeight: 600 }}>{g.project_group}</div>
+                          <div className="muted" style={{ fontSize: 11.5 }}>
+                            {g.departments.join("、") || "未分组"}
+                            {g.owners.length > 0 ? ` · ${g.owners.join("、")}` : ""}
+                          </div>
+                        </div>
+                        <span className="chip" style={{ fontSize: 11.5 }}>
+                          {selCount > 0 ? `${selCount}/` : ""}{g.app_count} 个应用
+                        </span>
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "2px 6px", fontSize: 11.5 }}
+                          onClick={() =>
+                            setBatchExpandedGroups((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(g.project_group)) next.delete(g.project_group);
+                              else next.add(g.project_group);
+                              return next;
+                            })
+                          }
+                        >
+                          {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />} 明细
+                        </button>
+                      </div>
+
+                      {expanded && (
+                        <div
+                          style={{
+                            borderTop: "1px dashed var(--border)",
+                            padding: "6px 10px 8px 32px",
+                            display: "grid",
+                            gap: 4,
+                          }}
+                        >
+                          {g.apps.map((a) => (
+                            <label
+                              key={a.project_id}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 8,
+                                fontSize: 12,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={batchSelectedPids.has(a.project_id)}
+                                onChange={() => toggleBatchApp(a.project_id)}
+                              />
+                              <span style={{ fontWeight: 500 }}>{a.app_name}</span>
+                              <span className="muted">{a.app_code || a.project_id}</span>
+                              <span className="muted" style={{ marginLeft: "auto", fontSize: 11 }}>
+                                {a.date}
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="confirm-footer" style={{ justifyContent: "space-between", alignItems: "center" }}>
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                已选 <b>{batchSelectedGroupCount}</b> 个项目，共 <b>{batchSelectedPids.size}</b> 份应用报告
+              </span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="btn" disabled={batchExporting} onClick={() => setBatchModalOpen(false)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={batchExporting || batchSelectedPids.size === 0}
+                  onClick={() => void handleRunBatchExport()}
+                >
+                  <Download size={14} />{" "}
+                  {batchExporting
+                    ? "打包导出中…"
+                    : `导出 ZIP (${batchSelectedPids.size} 份)`}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

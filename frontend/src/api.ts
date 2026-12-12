@@ -1,6 +1,7 @@
 import type {
   AuditLogEntry,
   AuthUser,
+  BatchExportOptionsResponse,
   CatalogProject,
   CodeChangeReportResponse,
   CodeChangeReportType,
@@ -261,6 +262,62 @@ export const api = {
     else if (params.q) suffixParts.push(params.q.slice(0, 20));
     if (params.level) suffixParts.push(params.level.replace("_", "-"));
     const fname = `AI代码质量审查报告_${suffixParts.join("_")}.docx`;
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+  },
+  batchExportReportOptions: (params: { scope: "batch" | "latest"; date?: string; run_id?: string }) => {
+    const sp = new URLSearchParams();
+    sp.set("scope", params.scope);
+    if (params.date) sp.set("date", params.date);
+    if (params.run_id) sp.set("run_id", params.run_id);
+    return request<BatchExportOptionsResponse>(`/api/reports/batch-export/options?${sp.toString()}`);
+  },
+  downloadBatchExportZip: async (payload: {
+    scope: "batch" | "latest";
+    date?: string;
+    run_id?: string;
+    project_groups?: string[];
+    project_ids?: string[];
+    format: "docx" | "md";
+    level?: string;
+  }) => {
+    const res = await fetch("/api/reports/batch-export", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try {
+        const err = await res.json();
+        if (err?.error) msg = err.error;
+      } catch {
+        // ignore
+      }
+      if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const cd = res.headers.get("Content-Disposition") || "";
+    const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+    const plainMatch = /filename="?([^";]+)"?/i.exec(cd);
+    let fname = `AI代码审查报告_按项目批量导出.zip`;
+    if (utf8Match?.[1]) {
+      try {
+        fname = decodeURIComponent(utf8Match[1]);
+      } catch {
+        fname = utf8Match[1];
+      }
+    } else if (plainMatch?.[1]) {
+      fname = plainMatch[1];
+    }
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = objUrl;

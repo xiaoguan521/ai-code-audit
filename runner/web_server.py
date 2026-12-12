@@ -39,6 +39,7 @@ import time
 import traceback
 import urllib.parse
 import uuid
+import zipfile
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -3313,6 +3314,283 @@ def _md_cell(val: object) -> str:
     return str(val or "").replace("|", "｜").replace("\r", " ").replace("\n", " ").strip()
 
 
+def _safe_zip_part(name: str, fallback: str = "unnamed", max_len: int = 80) -> str:
+    """清洗 ZIP 目录/文件名片段，防止路径穿越和 Windows/macOS 非法字符。"""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    cleaned = cleaned.replace("..", "_")
+    if not cleaned:
+        cleaned = fallback
+    return cleaned[:max_len].rstrip(" .") or fallback
+
+
+def _collect_exportable_reports(
+    output_dir: Path,
+    projects_csv: Path | None,
+    db: platform_db.PlatformDB | None,
+    *,
+    scope: str = "batch",
+    date_str: str = "",
+    run_id: str = "",
+    allowed_pids: set[str] | None = None,
+) -> tuple[list[dict], str | None]:
+    """收集可批量导出的报告清单（支持单批次或跨批次取最新成功报告）。"""
+    norm_scope = (scope or "batch").strip().lower()
+    if norm_scope not in ("batch", "latest"):
+        return [], "scope 仅支持 batch 或 latest"
+
+    catalog = {p["project_id"]: p for p in _load_catalog(projects_csv, db=db)}
+    items: list[dict] = []
+
+    def _make_item(rec: dict, d_str: str, rid: str, md_path: Path) -> dict:
+        pid = str(rec.get("project_id") or "")
+        meta = catalog.get(pid, {})
+        pname = str(meta.get("project_name") or rec.get("project_name") or pid).strip()
+        git_url = str(meta.get("git_url") or rec.get("git_url") or "")
+        proj_group = platform_db.extract_project_group(pname) or "未归属"
+        app_name = platform_db.derive_app_name(pname, git_url, pid, app_name=str(meta.get("app_name") or ""))
+        app_code = str(meta.get("app_code") or "").strip()
+        dept = str(meta.get("department") or rec.get("department") or "").strip() or "未分组"
+        owner = str(meta.get("owner") or rec.get("owner") or "").strip()
+        return {
+            "project_id": pid,
+            "project_name": pname,
+            "project_group": proj_group,
+            "app_name": app_name,
+            "app_code": app_code,
+            "department": dept,
+            "owner": owner,
+            "date": d_str,
+            "run_id": rid,
+            "md_path": md_path,
+        }
+
+    if norm_scope == "batch":
+        if not date_str or not run_id or not (_is_safe_segment(date_str) and _is_safe_segment(run_id)):
+            return [], "当前批次模式需要提供有效的 date 与 run_id"
+        run_data = _read_json(_resolve_run_file(output_dir, date_str, run_id))
+        if not isinstance(run_data, dict):
+            return [], f"未找到批次 {date_str}/{run_id}"
+        rep_dir = _resolve_report_dir(output_dir, date_str, run_id)
+        for rec in run_data.get("projects") or []:
+            if rec.get("status") != "ok":
+                continue
+            pid = str(rec.get("project_id") or "")
+            if not pid or not _is_safe_segment(pid):
+                continue
+            if allowed_pids is not None and pid not in allowed_pids:
+                continue
+            md_path = rep_dir / f"{pid}.md"
+            if not md_path.is_file():
+                continue
+            items.append(_make_item(rec, date_str, run_id, md_path))
+    else:
+        seen_pids: set[str] = set()
+        for run_meta in _discover_runs(output_dir, allowed_pids=allowed_pids):
+            d_str = str(run_meta.get("date") or "")
+            rid = str(run_meta.get("run_id") or "")
+            if not d_str or not rid:
+                continue
+            run_data = _read_json(_resolve_run_file(output_dir, d_str, rid))
+            if not isinstance(run_data, dict):
+                continue
+            rep_dir = _resolve_report_dir(output_dir, d_str, rid)
+            for rec in run_data.get("projects") or []:
+                if rec.get("status") != "ok":
+                    continue
+                pid = str(rec.get("project_id") or "")
+                if not pid or not _is_safe_segment(pid) or pid in seen_pids:
+                    continue
+                if allowed_pids is not None and pid not in allowed_pids:
+                    continue
+                md_path = rep_dir / f"{pid}.md"
+                if not md_path.is_file():
+                    continue
+                seen_pids.add(pid)
+                items.append(_make_item(rec, d_str, rid, md_path))
+
+    return items, None
+
+
+def _build_batch_export_options(
+    output_dir: Path,
+    projects_csv: Path | None,
+    db: platform_db.PlatformDB | None,
+    *,
+    scope: str = "batch",
+    date_str: str = "",
+    run_id: str = "",
+    allowed_pids: set[str] | None = None,
+) -> tuple[dict | None, str | None]:
+    """按所属项目分组返回可批量导出的报告选项。"""
+    items, err = _collect_exportable_reports(
+        output_dir, projects_csv, db,
+        scope=scope, date_str=date_str, run_id=run_id, allowed_pids=allowed_pids,
+    )
+    if err:
+        return None, err
+
+    grouped: dict[str, list[dict]] = {}
+    for it in items:
+        grouped.setdefault(it["project_group"], []).append(it)
+
+    projects_out: list[dict] = []
+    for grp_name in sorted(grouped.keys()):
+        grp_items = sorted(grouped[grp_name], key=lambda x: (x["app_name"], x["project_id"]))
+        depts = sorted({x["department"] for x in grp_items if x["department"]})
+        owners: set[str] = set()
+        for x in grp_items:
+            for o in re.split(r"[、,，/;；]+", x["owner"]):
+                o = o.strip()
+                if o:
+                    owners.add(o)
+        projects_out.append({
+            "project_group": grp_name,
+            "departments": depts,
+            "owners": sorted(owners),
+            "app_count": len(grp_items),
+            "apps": [
+                {
+                    "project_id": x["project_id"],
+                    "app_name": x["app_name"],
+                    "app_code": x["app_code"],
+                    "department": x["department"],
+                    "owner": x["owner"],
+                    "date": x["date"],
+                    "run_id": x["run_id"],
+                }
+                for x in grp_items
+            ],
+        })
+
+    return {
+        "scope": (scope or "batch").strip().lower(),
+        "date": date_str,
+        "run_id": run_id,
+        "total_projects": len(projects_out),
+        "total_apps": len(items),
+        "projects": projects_out,
+    }, None
+
+
+def _build_batch_export_zip(
+    output_dir: Path,
+    checklist: dict,
+    projects_csv: Path | None,
+    db: platform_db.PlatformDB | None,
+    *,
+    scope: str = "batch",
+    date_str: str = "",
+    run_id: str = "",
+    project_groups: list[str] | None = None,
+    project_ids: list[str] | None = None,
+    fmt: str = "docx",
+    level_raw: str = "",
+    allowed_pids: set[str] | None = None,
+) -> tuple[bytes | None, dict, str | None]:
+    """按项目分文件夹将所选报告打包为 ZIP（不生成额外汇总文档）。"""
+    norm_fmt = (fmt or "docx").strip().lower()
+    if norm_fmt not in ("docx", "md"):
+        return None, {}, "format 仅支持 docx 或 md"
+
+    lv_norm = (level_raw or "").strip().upper().replace("/", "_").replace("-", "_")
+    if lv_norm in ("", "ALL", "FULL"):
+        lv_norm = ""
+    elif lv_norm not in ("P0", "P1", "P2_P3"):
+        return None, {}, "level 仅支持空(完整报告) / P0 / P1 / P2_P3"
+
+    sel_groups = {str(g).strip() for g in (project_groups or []) if str(g).strip()}
+    sel_pids = {str(p).strip() for p in (project_ids or []) if str(p).strip()}
+    if not sel_groups and not sel_pids:
+        return None, {}, "请至少选择一个项目或应用"
+
+    items, err = _collect_exportable_reports(
+        output_dir, projects_csv, db,
+        scope=scope, date_str=date_str, run_id=run_id, allowed_pids=allowed_pids,
+    )
+    if err:
+        return None, {}, err
+
+    selected = [
+        it for it in items
+        if (it["project_id"] in sel_pids) or (it["project_group"] in sel_groups)
+    ]
+    if not selected:
+        return None, {}, "所选项目暂无可导出的成功审查报告"
+
+    def _render_one(it: dict) -> tuple[dict, bytes | None]:
+        if lv_norm:
+            built = _build_filtered_batch_report(
+                output_dir, it["date"], it["run_id"], checklist, projects_csv, db,
+                allowed_pids=allowed_pids,
+                level_raw=lv_norm,
+                project_id_filter=it["project_id"],
+            )
+            if built.get("not_found") or int(built.get("matched_project_count") or 0) == 0:
+                return it, None
+            md_text = str(built.get("markdown") or "")
+        else:
+            md_text = it["md_path"].read_text(encoding="utf-8", errors="replace")
+
+        if norm_fmt == "docx":
+            title_txt = f"{it['project_group']} - {it['app_name']}"
+            data_bytes = docx_export.markdown_to_docx_bytes(md_text, title=title_txt)
+        else:
+            data_bytes = md_text.encode("utf-8")
+        return it, data_bytes
+
+    rendered: list[tuple[dict, bytes]] = []
+    if len(selected) == 1:
+        it0, b0 = _render_one(selected[0])
+        if b0 is not None:
+            rendered.append((it0, b0))
+    else:
+        with cf.ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
+            for it, b in pool.map(_render_one, selected):
+                if b is not None:
+                    rendered.append((it, b))
+
+    if not rendered:
+        return None, {}, "所选项目在当前等级筛选下无可导出的问题报告"
+
+    ext = "docx" if norm_fmt == "docx" else "md"
+    buf = io.BytesIO()
+    used_arcnames: set[str] = set()
+    exported_groups: set[str] = set()
+
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for it, data_bytes in rendered:
+            folder = _safe_zip_part(it["project_group"], fallback="未归属项目")
+            exported_groups.add(it["project_group"])
+            app_part = _safe_zip_part(it["app_name"], fallback=it["project_id"])
+            code_part = _safe_zip_part(it["app_code"] or it["project_id"], fallback=it["project_id"])
+            if app_part.lower() == code_part.lower():
+                base_name = app_part
+            else:
+                base_name = f"{app_part}_{code_part}"
+            if lv_norm:
+                base_name = f"{base_name}_{lv_norm.replace('_', '-')}"
+            arcname = f"{folder}/{base_name}.{ext}"
+            if arcname.lower() in used_arcnames:
+                arcname = f"{folder}/{base_name}_{_safe_zip_part(it['project_id'])}.{ext}"
+            idx = 2
+            while arcname.lower() in used_arcnames:
+                arcname = f"{folder}/{base_name}_{idx}.{ext}"
+                idx += 1
+            used_arcnames.add(arcname.lower())
+            zf.writestr(arcname, data_bytes)
+
+    meta_out = {
+        "scope": (scope or "batch").strip().lower(),
+        "format": norm_fmt,
+        "level": lv_norm or "ALL",
+        "project_count": len(exported_groups),
+        "file_count": len(rendered),
+        "skipped_count": len(selected) - len(rendered),
+    }
+    return buf.getvalue(), meta_out, None
+
+
 def _build_filtered_batch_report(
     output_dir: Path,
     date_str: str,
@@ -4016,8 +4294,17 @@ class AuditHandler(BaseHTTPRequestHandler):
                     p["department"] = meta["department"]
                 if not p.get("owner") and meta.get("owner"):
                     p["owner"] = meta["owner"]
-                if not p.get("project_name") and meta.get("project_name"):
+                if meta.get("project_name"):
                     p["project_name"] = meta["project_name"]
+                elif not p.get("project_name"):
+                    p["project_name"] = pid
+                p["app_name"] = platform_db.derive_app_name(
+                    str(p.get("project_name") or pid),
+                    str(meta.get("git_url") or p.get("git_url") or ""),
+                    pid,
+                    app_name=str(meta.get("app_name") or ""),
+                )
+                p["app_code"] = str(meta.get("app_code") or "").strip()
                 p["has_rejected_draft"] = bool(_is_safe_segment(pid) and (res_dir / f"{pid}.rejected.md").is_file())
                 if isinstance(p.get("report_scores"), dict):
                     rs = dict(p["report_scores"])
@@ -4029,6 +4316,19 @@ class AuditHandler(BaseHTTPRequestHandler):
             if allowed_pids is not None:
                 data["pending_projects"] = [pid for pid in (data.get("pending_projects") or []) if pid in allowed_pids]
             return self._send_json(200, data)
+
+        if path == "/api/reports/batch-export/options":
+            qs = urllib.parse.parse_qs(parsed.query)
+            scope_param = (qs.get("scope", ["batch"])[0] or "batch").strip().lower()
+            d_param = (qs.get("date", [""])[0] or "").strip()
+            r_param = (qs.get("run_id", [""])[0] or "").strip()
+            res_opt, err_opt = _build_batch_export_options(
+                output_dir, effective_csv, db,
+                scope=scope_param, date_str=d_param, run_id=r_param, allowed_pids=allowed_pids,
+            )
+            if err_opt:
+                return self._send_json(400, {"error": err_opt})
+            return self._send_json(200, res_opt)
 
         if path in ("/api/reports/weekly-summary", "/api/reports/weekly-summary/docx"):
             qs = urllib.parse.parse_qs(parsed.query)
@@ -5490,6 +5790,42 @@ class AuditHandler(BaseHTTPRequestHandler):
                             detail={"sent": res["sent"], "failed": res["failed"], "skipped": res["skipped"]},
                             client_ip=client_ip)
             return self._send_json(200, res)
+
+        if path == "/api/reports/batch-export":
+            payload = self._read_json_body()
+            if payload is None:
+                return self._send_json(400, {"error": "无效的 JSON 请求体"})
+            effective_csv = _effective_projects_csv(self.cfg)
+            allowed_pids = _allowed_pids_for_user(cur_user, effective_csv, db=db)
+            scope_p = str(payload.get("scope") or "batch").strip().lower()
+            d_p = str(payload.get("date") or "").strip()
+            r_p = str(payload.get("run_id") or "").strip()
+            fmt_p = str(payload.get("format") or "docx").strip().lower()
+            lv_p = str(payload.get("level") or "").strip()
+            pg_list = payload.get("project_groups") if isinstance(payload.get("project_groups"), list) else []
+            pid_list = payload.get("project_ids") if isinstance(payload.get("project_ids"), list) else []
+            zip_bytes, meta_out, err_msg = _build_batch_export_zip(
+                self.cfg["output_dir"],
+                self.cfg["checklist"],
+                effective_csv,
+                db,
+                scope=scope_p,
+                date_str=d_p,
+                run_id=r_p,
+                project_groups=[str(x) for x in pg_list],
+                project_ids=[str(x) for x in pid_list],
+                fmt=fmt_p,
+                level_raw=lv_p,
+                allowed_pids=allowed_pids,
+            )
+            if err_msg or zip_bytes is None:
+                return self._send_json(400, {"error": err_msg or "批量导出失败"})
+            tag = f"{d_p}_{r_p}" if scope_p == "batch" and d_p and r_p else f"最新报告_{dt.date.today().isoformat()}"
+            if meta_out.get("level") and meta_out["level"] != "ALL":
+                tag = f"{tag}_{meta_out['level'].replace('_', '-')}"
+            fname = f"AI代码审查报告_按项目批量导出_{tag}.zip"
+            db.record_audit(cur_user, "batch_export_reports", target=tag, detail=meta_out, client_ip=client_ip)
+            return self._send_binary(zip_bytes, "application/zip", fname)
 
         if path.startswith("/api/runs/") and path.endswith("/summary"):
             if not self._require_role(cur_user, ("superadmin", "admin")):

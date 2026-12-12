@@ -147,6 +147,8 @@ export interface OverviewResponse {
 export interface RunProjectRecord {
   project_id: string;
   project_name?: string;
+  app_name?: string;
+  app_code?: string;
   department?: string;
   owner?: string;
   status: string;
@@ -271,6 +273,33 @@ export interface ReportResponse {
     coverage?: number | null;
     scored_dimensions?: number | null;
   } | null;
+}
+
+export interface BatchExportAppItem {
+  project_id: string;
+  app_name: string;
+  app_code: string;
+  department: string;
+  owner: string;
+  date: string;
+  run_id: string;
+}
+
+export interface BatchExportProjectGroup {
+  project_group: string;
+  departments: string[];
+  owners: string[];
+  app_count: number;
+  apps: BatchExportAppItem[];
+}
+
+export interface BatchExportOptionsResponse {
+  scope: "batch" | "latest";
+  date?: string;
+  run_id?: string;
+  total_projects: number;
+  total_apps: number;
+  projects: BatchExportProjectGroup[];
 }
 
 export interface CatalogProject {
