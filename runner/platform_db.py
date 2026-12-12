@@ -634,10 +634,9 @@ class PlatformDB:
                         "UPDATE projects SET project_name = ?, app_name = ?, app_code = ? WHERE project_id = ?",
                         (new_pname, new_app, p_code, lr["project_id"]),
                     )
-            # 兼容已有数据库：为 audit_ledger 表补齐应用名、代码地址、分支、人工修改时限、出现次数/日期与删除墓碑字段
+            # 兼容已有数据库：为 audit_ledger 表补齐应用名、代码地址、分支、人工修改时限与删除标记字段
             ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_ledger)").fetchall()}
             added_manual_col = "planned_due_manual" not in ledger_cols
-            added_occ_col = "occurrence_count" not in ledger_cols
             for col_name, col_def in (
                 ("app_name", "TEXT NOT NULL DEFAULT ''"),
                 ("git_url", "TEXT NOT NULL DEFAULT ''"),
@@ -649,62 +648,6 @@ class PlatformDB:
             ):
                 if col_name not in ledger_cols:
                     conn.execute(f"ALTER TABLE audit_ledger ADD COLUMN {col_name} {col_def}")
-            if added_occ_col:
-                # 首次升级：为历史台账回填出现日期
-                conn.execute(
-                    "UPDATE audit_ledger SET occurrence_dates = run_date WHERE occurrence_dates = ''"
-                )
-            # 合并同一 (project_id, fingerprint) 下因历史按 level 拆行产生的重复活跃记录，避免与 UNIQUE(run_date, run_id, project_id, fingerprint) 冲突
-            dup_groups = conn.execute(
-                """
-                SELECT project_id, fingerprint, COUNT(*) AS cnt
-                FROM audit_ledger
-                WHERE deleted_at IS NULL
-                GROUP BY project_id, fingerprint
-                HAVING cnt > 1
-                """
-            ).fetchall()
-            for grp in dup_groups:
-                rows_g = conn.execute(
-                    """
-                    SELECT id, run_date, run_id, batch_key, level, occurrence_count, occurrence_dates,
-                           need_fix, planned_due_date, planned_due_manual,
-                           is_fixed, actual_fix_date, remark, updated_by
-                    FROM audit_ledger
-                    WHERE deleted_at IS NULL AND project_id = ? AND fingerprint = ?
-                    ORDER BY run_date ASC, id ASC
-                    """,
-                    (grp["project_id"], grp["fingerprint"]),
-                ).fetchall()
-                if len(rows_g) <= 1:
-                    continue
-                keep = rows_g[-1]
-                all_dates: list[str] = []
-                for x in rows_g:
-                    raw_dates = str(x["occurrence_dates"] or x["run_date"] or "")
-                    for part in re.split(r"[、,，\s]+", raw_dates):
-                        p = part.strip()
-                        if p:
-                            all_dates.append(p)
-                dates_list = sorted(set(all_dates))
-                occ_cnt = max(
-                    0,
-                    len(dates_list) - 1,
-                    max(int(x["occurrence_count"] or 0) for x in rows_g),
-                )
-                best_level = min(
-                    (str(x["level"] or "P3").upper() for x in rows_g),
-                    key=self._ledger_level_rank,
-                )
-                conn.execute(
-                    "UPDATE audit_ledger SET level = ?, occurrence_count = ?, occurrence_dates = ? WHERE id = ?",
-                    (best_level, occ_cnt, "、".join(dates_list), int(keep["id"])),
-                )
-                drop_ids = [int(x["id"]) for x in rows_g[:-1]]
-                conn.execute(
-                    f"DELETE FROM audit_ledger WHERE id IN ({','.join('?' for _ in drop_ids)})",
-                    drop_ids,
-                )
             if added_manual_col:
                 # 首次升级：对尚未人工修改过的历史台账行按各自批次日期重新纠正计划完成时间
                 rows_to_fix = conn.execute(
@@ -2149,12 +2092,10 @@ class PlatformDB:
         *,
         mark_synced: bool = True,
     ) -> dict:
-        """将单个扫描批次的问题按应用相对周次周期规则同步入台账，同问题合并单行累加出现次数与日期，并跳过已删墓碑。"""
+        """将单个扫描批次的问题按批次忠实同步入台账，自动继承历史同指纹人工填报，并跳过已删记录。"""
         now = _now_iso()
         batch_key = f"{run_date} / {run_id}"
-        batch_monday = self._ledger_week_monday(run_date)
-        week_monday_str = batch_monday.isoformat()
-        inserted, inherited, updated, skipped_cadence, skipped_deleted = 0, 0, 0, 0, 0
+        inserted, inherited, updated, skipped_deleted = 0, 0, 0, 0
 
         # 同批次内同一 (project_id, fingerprint) 若因模型判定波动出现多条（含不同等级），先按更高风险等级去重，避免撞上 UNIQUE(run_date, run_id, project_id, fingerprint)
         dedup_entries: dict[tuple[str, str], dict] = {}
@@ -2164,223 +2105,142 @@ class PlatformDB:
             if not pid or not fp:
                 continue
             key = (pid, fp)
-            prev = dedup_entries.get(key)
-            if prev is None:
+            prev_item = dedup_entries.get(key)
+            if prev_item is None:
                 dedup_entries[key] = item
             else:
                 new_rank = self._ledger_level_rank(str(item.get("level") or "P3"))
-                old_rank = self._ledger_level_rank(str(prev.get("level") or "P3"))
+                old_rank = self._ledger_level_rank(str(prev_item.get("level") or "P3"))
                 if new_rank < old_rank:
                     dedup_entries[key] = item
 
-        # 按 project_id -> level_group 分组，以便按各应用首次入账周次计算相对周数
-        by_proj: dict[str, dict[str, list[dict]]] = {}
-        for item in dedup_entries.values():
-            pid = str(item.get("project_id") or "").strip()
-            lg = self._ledger_level_group(str(item.get("level") or "P3"))
-            by_proj.setdefault(pid, {}).setdefault(lg, []).append(item)
-
         with self._lock, self._connect() as conn:
-            for pid, groups in by_proj.items():
-                anchor_row = conn.execute(
-                    "SELECT first_week_monday FROM audit_ledger_app_anchor WHERE project_id = ?",
-                    (pid,),
+            for item in dedup_entries.values():
+                pid = str(item.get("project_id") or "").strip()
+                fp = str(item.get("fingerprint") or "").strip()
+                existing = conn.execute(
+                    """
+                    SELECT id, planned_due_manual, updated_by, deleted_at
+                    FROM audit_ledger
+                    WHERE run_date = ? AND run_id = ? AND project_id = ? AND fingerprint = ?
+                    """,
+                    (run_date, run_id, pid, fp),
                 ).fetchone()
-                if anchor_row is None:
-                    # 兼容历史已有台账：取最早出现周作为锚点
-                    hist_min = conn.execute(
-                        "SELECT MIN(run_date) AS min_d FROM audit_ledger WHERE project_id = ?",
-                        (pid,),
-                    ).fetchone()
-                    anchor_monday = batch_monday
-                    if hist_min and hist_min["min_d"]:
-                        hm = self._ledger_week_monday(str(hist_min["min_d"]))
-                        if hm < anchor_monday:
-                            anchor_monday = hm
-                    conn.execute(
-                        "INSERT OR REPLACE INTO audit_ledger_app_anchor (project_id, first_week_monday) VALUES (?, ?)",
-                        (pid, anchor_monday.isoformat()),
-                    )
-                else:
-                    anchor_monday = self._ledger_week_monday(str(anchor_row["first_week_monday"]))
-                    if batch_monday < anchor_monday:
-                        anchor_monday = batch_monday
-                        conn.execute(
-                            "UPDATE audit_ledger_app_anchor SET first_week_monday = ? WHERE project_id = ?",
-                            (anchor_monday.isoformat(), pid),
-                        )
+                pname = str(item.get("project_name") or pid)[:200]
+                git_url = str(item.get("git_url") or "")[:500]
+                branch = str(item.get("branch") or "")[:120]
+                app_name = str(item.get("app_name") or derive_app_name(pname, git_url, pid))[:160]
+                dept = str(item.get("department") or "")[:120]
+                owner = str(item.get("owner") or "")[:120]
+                dim = str(item.get("dimension") or "")[:60]
+                item_id = str(item.get("item_id") or "")[:32]
+                item_name = str(item.get("item_name") or "")[:120]
+                level = str(item.get("level") or "P3").upper()[:8]
+                issue_id = str(item.get("issue_id") or "")[:32]
+                title = str(item.get("title") or "")[:300]
+                detail = str(item.get("detail") or title)[:2000]
+                default_due = calc_planned_due_date(run_date, level)
 
-                rel_week = ((batch_monday - anchor_monday).days // 7) + 1
-
-                for lg, lg_items in groups.items():
-                    if not self._is_rel_week_eligible(lg, rel_week):
-                        skipped_cadence += len(lg_items)
+                if existing is not None:
+                    if existing["deleted_at"]:
+                        skipped_deleted += 1
                         continue
+                    # 仅刷新非人工元数据；若计划完成时间未被人工修改，确保与当前批次日期对齐
+                    is_manual_due = bool(existing["planned_due_manual"]) or bool(str(existing["updated_by"] or "").strip())
+                    conn.execute(
+                        """
+                        UPDATE audit_ledger
+                        SET project_name = ?,
+                            app_name = CASE WHEN ? != '' THEN ? ELSE app_name END,
+                            git_url = CASE WHEN ? != '' THEN ? ELSE git_url END,
+                            branch = CASE WHEN ? != '' THEN ? ELSE branch END,
+                            department = ?, owner = ?,
+                            dimension = CASE WHEN ? != '' THEN ? ELSE dimension END,
+                            item_name = CASE WHEN ? != '' THEN ? ELSE item_name END,
+                            level = ?,
+                            detail = CASE WHEN detail = '' THEN ? ELSE detail END,
+                            planned_due_date = CASE WHEN ? = 0 THEN ? ELSE planned_due_date END
+                        WHERE id = ?
+                        """,
+                        (
+                            pname, app_name, app_name, git_url, git_url, branch, branch,
+                            dept, owner, dim, dim, item_name, item_name, level, detail,
+                            1 if is_manual_due else 0, default_due,
+                            int(existing["id"]),
+                        ),
+                    )
+                    updated += 1
+                    continue
 
-                    wk_row = conn.execute(
-                        "SELECT run_date, run_id FROM audit_ledger_app_weeks WHERE project_id = ? AND level_group = ? AND week_monday = ?",
-                        (pid, lg, week_monday_str),
-                    ).fetchone()
-                    is_same_batch_resync = False
-                    if wk_row is not None:
-                        if str(wk_row["run_date"]) == run_date and str(wk_row["run_id"]) == run_id:
-                            is_same_batch_resync = True
-                        else:
-                            # 同周该应用该等级已记录过一次，本周不再重复生成
-                            skipped_cadence += len(lg_items)
-                            continue
+                # 新条目：先查找同一项目同一指纹的历史台账记录以继承人工填报
+                # 计划完成时间默认按当前批次日期计算，仅当历史批次被人工修改过时才继承人工设定的计划时间
+                prev = conn.execute(
+                    """
+                    SELECT need_fix, planned_due_date, planned_due_manual, is_fixed, actual_fix_date, remark
+                    FROM audit_ledger
+                    WHERE deleted_at IS NULL AND project_id = ? AND fingerprint = ?
+                    ORDER BY run_date DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (pid, fp),
+                ).fetchone()
+
+                planned_manual = 0
+                if prev is not None:
+                    need_fix = str(prev["need_fix"] or "是")
+                    if bool(prev["planned_due_manual"]) and str(prev["planned_due_date"] or "").strip():
+                        planned_due = str(prev["planned_due_date"])
+                        planned_manual = 1
                     else:
-                        conn.execute(
-                            """
-                            INSERT INTO audit_ledger_app_weeks (project_id, level_group, week_monday, run_date, run_id)
-                            VALUES (?, ?, ?, ?, ?)
-                            """,
-                            (pid, lg, week_monday_str, run_date, run_id),
-                        )
-
-                    for item in lg_items:
-                        fp = str(item.get("fingerprint") or "").strip()
-                        pname = str(item.get("project_name") or pid)[:200]
-                        git_url = str(item.get("git_url") or "")[:500]
-                        branch = str(item.get("branch") or "")[:120]
-                        app_name = str(item.get("app_name") or derive_app_name(pname, git_url, pid))[:160]
-                        dept = str(item.get("department") or "")[:120]
-                        owner = str(item.get("owner") or "")[:120]
-                        dim = str(item.get("dimension") or "")[:60]
-                        item_id = str(item.get("item_id") or "")[:32]
-                        item_name = str(item.get("item_name") or "")[:120]
-                        level = str(item.get("level") or "P3").upper()[:8]
-                        issue_id = str(item.get("issue_id") or "")[:32]
-                        title = str(item.get("title") or "")[:300]
-                        detail = str(item.get("detail") or title)[:2000]
-                        default_due = calc_planned_due_date(run_date, level)
-
-                        existing = conn.execute(
-                            """
-                            SELECT id, run_date, run_id, level, planned_due_manual, updated_by,
-                                   occurrence_count, occurrence_dates, deleted_at
-                            FROM audit_ledger
-                            WHERE project_id = ? AND fingerprint = ?
-                            ORDER BY CASE WHEN deleted_at IS NOT NULL THEN 0 ELSE 1 END ASC, id DESC
-                            LIMIT 1
-                            """,
-                            (pid, fp),
-                        ).fetchone()
-
-                        if existing is not None:
-                            # 墓碑标记：管理员删除后的记录永久跳过，不再拉回
-                            if existing["deleted_at"]:
-                                skipped_deleted += 1
-                                continue
-
-                            is_manual_due = bool(existing["planned_due_manual"]) or bool(str(existing["updated_by"] or "").strip())
-                            same_batch = is_same_batch_resync or (
-                                str(existing["run_date"]) == run_date and str(existing["run_id"]) == run_id
-                            )
-                            if same_batch:
-                                conn.execute(
-                                    """
-                                    UPDATE audit_ledger
-                                    SET project_name = ?,
-                                        app_name = CASE WHEN ? != '' THEN ? ELSE app_name END,
-                                        git_url = CASE WHEN ? != '' THEN ? ELSE git_url END,
-                                        branch = CASE WHEN ? != '' THEN ? ELSE branch END,
-                                        department = ?, owner = ?,
-                                        dimension = CASE WHEN ? != '' THEN ? ELSE dimension END,
-                                        item_name = CASE WHEN ? != '' THEN ? ELSE item_name END,
-                                        level = ?,
-                                        detail = CASE WHEN detail = '' THEN ? ELSE detail END,
-                                        planned_due_date = CASE WHEN ? = 0 THEN ? ELSE planned_due_date END
-                                    WHERE id = ?
-                                    """,
-                                    (
-                                        pname, app_name, app_name, git_url, git_url, branch, branch,
-                                        dept, owner, dim, dim, item_name, item_name, level, detail,
-                                        1 if is_manual_due else 0, default_due,
-                                        int(existing["id"]),
-                                    ),
-                                )
-                            else:
-                                # 新周次命中同一问题：单行合并，累加出现次数并追加出现日期，同时更新最新批次号与等级
-                                new_occ_count = int(existing["occurrence_count"] or 0) + 1
-                                new_occ_dates = self._merge_occurrence_dates(
-                                    str(existing["occurrence_dates"] or existing["run_date"] or ""),
-                                    run_date,
-                                )
-                                conn.execute(
-                                    """
-                                    UPDATE audit_ledger
-                                    SET batch_key = ?, run_date = ?, run_id = ?,
-                                        project_name = ?,
-                                        app_name = CASE WHEN ? != '' THEN ? ELSE app_name END,
-                                        git_url = CASE WHEN ? != '' THEN ? ELSE git_url END,
-                                        branch = CASE WHEN ? != '' THEN ? ELSE branch END,
-                                        department = ?, owner = ?,
-                                        dimension = CASE WHEN ? != '' THEN ? ELSE dimension END,
-                                        item_name = CASE WHEN ? != '' THEN ? ELSE item_name END,
-                                        level = ?,
-                                        detail = CASE WHEN detail = '' THEN ? ELSE detail END,
-                                        occurrence_count = ?,
-                                        occurrence_dates = ?,
-                                        updated_at = ?
-                                    WHERE id = ?
-                                    """,
-                                    (
-                                        batch_key, run_date, run_id,
-                                        pname, app_name, app_name, git_url, git_url, branch, branch,
-                                        dept, owner, dim, dim, item_name, item_name, level, detail,
-                                        new_occ_count, new_occ_dates, now,
-                                        int(existing["id"]),
-                                    ),
-                                )
-                                inherited += 1
-                            updated += 1
-                            continue
-
-                        # 首次出现：occurrence_count = 0，occurrence_dates = run_date；参考 issue_triages 已有误报/修复标记
-                        tr = conn.execute(
-                            "SELECT status, reason, updated_at FROM issue_triages WHERE project_id = ? AND fingerprint = ?",
-                            (pid, fp),
-                        ).fetchone()
-                        need_fix = "是"
                         planned_due = default_due
-                        planned_manual = 0
-                        is_fixed = "否"
-                        actual_fix = ""
-                        remark = ""
-                        if tr is not None:
-                            st_v = str(tr["status"] or "open")
-                            if st_v == "exempted":
-                                need_fix = "否"
-                                remark = str(tr["reason"] or "")[:500]
-                            elif st_v == "fixed":
-                                is_fixed = "是"
-                                actual_fix = str(tr["updated_at"] or "")[:10]
-                                remark = str(tr["reason"] or "")[:500]
-                            elif tr["reason"]:
-                                remark = str(tr["reason"] or "")[:500]
+                    is_fixed = str(prev["is_fixed"] or "否")
+                    actual_fix = str(prev["actual_fix_date"] or "")
+                    remark = str(prev["remark"] or "")
+                    inherited += 1
+                else:
+                    # 若尚无历史台账，参考 issue_triages 已有误报/修复标记
+                    tr = conn.execute(
+                        "SELECT status, reason, updated_at FROM issue_triages WHERE project_id = ? AND fingerprint = ?",
+                        (pid, fp),
+                    ).fetchone()
+                    need_fix = "是"
+                    planned_due = default_due
+                    is_fixed = "否"
+                    actual_fix = ""
+                    remark = ""
+                    if tr is not None:
+                        st_v = str(tr["status"] or "open")
+                        if st_v == "exempted":
+                            need_fix = "否"
+                            remark = str(tr["reason"] or "")[:500]
+                        elif st_v == "fixed":
+                            is_fixed = "是"
+                            actual_fix = str(tr["updated_at"] or "")[:10]
+                            remark = str(tr["reason"] or "")[:500]
+                        elif tr["reason"]:
+                            remark = str(tr["reason"] or "")[:500]
 
-                        conn.execute(
-                            """
-                            INSERT INTO audit_ledger (
-                                batch_key, run_date, run_id, project_id, project_name, app_name, git_url, branch,
-                                department, owner,
-                                dimension, item_id, item_name, level, issue_id, title, detail, fingerprint,
-                                occurrence_count, occurrence_dates, deleted_at,
-                                need_fix, planned_due_date, planned_due_manual, is_fixed, actual_fix_date, remark,
-                                updated_by, updated_at, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, '', ?, ?)
-                            """,
-                            (
-                                batch_key, run_date, run_id, pid, pname, app_name, git_url, branch,
-                                dept, owner,
-                                dim, item_id, item_name, level, issue_id, title, detail, fp,
-                                run_date,
-                                need_fix, planned_due, planned_manual, is_fixed, actual_fix, remark,
-                                now, now,
-                            ),
-                        )
-                        inserted += 1
+                conn.execute(
+                    """
+                    INSERT INTO audit_ledger (
+                        batch_key, run_date, run_id, project_id, project_name, app_name, git_url, branch,
+                        department, owner,
+                        dimension, item_id, item_name, level, issue_id, title, detail, fingerprint,
+                        occurrence_count, occurrence_dates, deleted_at,
+                        need_fix, planned_due_date, planned_due_manual, is_fixed, actual_fix_date, remark,
+                        updated_by, updated_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                    """,
+                    (
+                        batch_key, run_date, run_id, pid, pname, app_name, git_url, branch,
+                        dept, owner,
+                        dim, item_id, item_name, level, issue_id, title, detail, fp,
+                        run_date,
+                        need_fix, planned_due, planned_manual, is_fixed, actual_fix, remark,
+                        now, now,
+                    ),
+                )
+                inserted += 1
 
             if mark_synced:
                 conn.execute(
@@ -2391,7 +2251,7 @@ class PlatformDB:
             "inserted": inserted,
             "inherited": inherited,
             "updated": updated,
-            "skipped_cadence": skipped_cadence,
+            "skipped_cadence": 0,
             "skipped_deleted": skipped_deleted,
         }
 

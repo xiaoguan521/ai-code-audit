@@ -249,50 +249,33 @@ class CodeChangeReportTest(unittest.TestCase):
             docx_bytes = docx_export.markdown_to_docx_bytes(md, title=res["title"])
             self.assertTrue(docx_bytes.startswith(b"PK\x03\x04"))
 
-    def test_ledger_p0_p1_p2_p3_relative_week_cadence_and_tombstone(self) -> None:
+    def test_ledger_per_batch_sync_no_weekly_cadence_skip(self) -> None:
+        """每个批次忠实记录全部等级问题（不做 1/2/3 周频次跳过），新批次自动继承历史人工填报。"""
         with tempfile.TemporaryDirectory() as td:
             db = platform_db.PlatformDB(Path(td) / "platform.db")
 
             def _entries() -> list[dict]:
                 return [
-                    {"project_id": "app-1", "project_name": "项目A / app-1", "level": "P0", "item_id": "1.1", "title": "p0 issue", "fingerprint": "fp-p0"},
-                    {"project_id": "app-1", "project_name": "项目A / app-1", "level": "P1", "item_id": "2.1", "title": "p1 issue", "fingerprint": "fp-p1"},
-                    {"project_id": "app-1", "project_name": "项目A / app-1", "level": "P2", "item_id": "3.1", "title": "p2 issue", "fingerprint": "fp-p2"},
-                    {"project_id": "app-1", "project_name": "项目A / app-1", "level": "P3", "item_id": "4.1", "title": "p3 issue", "fingerprint": "fp-p3"},
+                    {"project_id": "app-1", "project_name": "项目A", "app_name": "应用1", "level": "P0", "item_id": "1.1", "title": "p0 issue", "fingerprint": "fp-p0"},
+                    {"project_id": "app-1", "project_name": "项目A", "app_name": "应用1", "level": "P1", "item_id": "2.1", "title": "p1 issue", "fingerprint": "fp-p1"},
+                    {"project_id": "app-1", "project_name": "项目A", "app_name": "应用1", "level": "P2", "item_id": "3.1", "title": "p2 issue", "fingerprint": "fp-p2"},
+                    {"project_id": "app-1", "project_name": "项目A", "app_name": "应用1", "level": "P3", "item_id": "4.1", "title": "p3 issue", "fingerprint": "fp-p3"},
                 ]
 
-            # 第 1 周（2026-11-02）：P0/P1/P2/P3 全部首次入账，出现次数均为 0
-            db.sync_ledger_entries("2026-11-02", "w1-a", _entries())
-            # 同周再次运行（2026-11-05）：不重复累加
-            db.sync_ledger_entries("2026-11-05", "w1-b", _entries())
-            rows = {r["level"]: r for r in db.list_ledger_entries()}
-            self.assertEqual({lv: rows[lv]["occurrence_count"] for lv in ("P0", "P1", "P2", "P3")}, {"P0": 0, "P1": 0, "P2": 0, "P3": 0})
-
-            # 第 2 周（2026-11-09）：仅 P0 累加（P1 偶数周跳过，P2/P3 跳过）
-            db.sync_ledger_entries("2026-11-09", "w2", _entries())
-            rows = {r["level"]: r for r in db.list_ledger_entries()}
-            self.assertEqual({lv: rows[lv]["occurrence_count"] for lv in ("P0", "P1", "P2", "P3")}, {"P0": 1, "P1": 0, "P2": 0, "P3": 0})
-
-            # 第 3 周（2026-11-16）：P0 + P1 累加（奇数周），P2/P3 仍跳过
-            db.sync_ledger_entries("2026-11-16", "w3", _entries())
-            rows = {r["level"]: r for r in db.list_ledger_entries()}
-            self.assertEqual({lv: rows[lv]["occurrence_count"] for lv in ("P0", "P1", "P2", "P3")}, {"P0": 2, "P1": 1, "P2": 0, "P3": 0})
-
-            # 第 4 周（2026-11-23）：P0 + P2/P3 累加（每三周一次：W1/W4），P1 偶数周跳过
-            db.sync_ledger_entries("2026-11-23", "w4", _entries())
-            rows = {r["level"]: r for r in db.list_ledger_entries()}
-            self.assertEqual({lv: rows[lv]["occurrence_count"] for lv in ("P0", "P1", "P2", "P3")}, {"P0": 3, "P1": 1, "P2": 1, "P3": 1})
-            self.assertEqual(rows["P2"]["occurrence_dates"], "2026-11-02、2026-11-23")
-
-            # 删除 P2 后，第 7 周（2026-12-14）同步不再拉回 P2
-            db.delete_ledger_entries([rows["P2"]["id"]], deleted_by="admin")
-            db.sync_ledger_entries("2026-12-14", "w7", _entries())
-            after = {r["level"]: r for r in db.list_ledger_entries()}
-            self.assertNotIn("P2", after)
-            self.assertEqual(after["P3"]["occurrence_count"], 2)
+            r1 = db.sync_ledger_entries("2026-11-02", "w1-a", _entries())
+            r2 = db.sync_ledger_entries("2026-11-05", "w1-b", _entries())
+            r3 = db.sync_ledger_entries("2026-11-09", "w2", _entries())
+            self.assertEqual(r1["inserted"], 4)
+            self.assertEqual(r1["skipped_cadence"], 0)
+            self.assertEqual(r2["inserted"], 4)
+            self.assertEqual(r2["inherited"], 4)
+            self.assertEqual(r3["inserted"], 4)
+            self.assertEqual(r3["skipped_cadence"], 0)
+            self.assertEqual(len(db.list_ledger_entries()), 12)
+            self.assertEqual(len(db.list_ledger_entries(batch="2026-11-09 / w2")), 4)
 
     def test_ledger_same_fingerprint_different_level_no_unique_conflict(self) -> None:
-        """同批次或跨批次出现同指纹但不同等级的问题时，不应触发 UNIQUE 约束冲突，并保留更高风险等级。"""
+        """同批次出现同指纹但不同等级的问题时，不应触发 UNIQUE 约束冲突，并保留更高风险等级。"""
         with tempfile.TemporaryDirectory() as td:
             db = platform_db.PlatformDB(Path(td) / "platform.db")
 
@@ -308,11 +291,11 @@ class CodeChangeReportTest(unittest.TestCase):
                 ],
             )
             self.assertEqual(res1["inserted"], 2)
-            rows = {r["fingerprint"]: r for r in db.list_ledger_entries()}
+            rows = {r["fingerprint"]: r for r in db.list_ledger_entries(batch="2026-11-02 / w1")}
             self.assertEqual(rows["fp-same"]["level"], "P1")
             self.assertEqual(rows["fp-p2p3"]["level"], "P2")
 
-            # 2. 跨批次同指纹等级变化（W2 中 fp-same 从 P1 变为 P0）：单行合并并更新等级与出现次数
+            # 2. 新批次同指纹等级变化（W2 中 fp-same 变为 P0）：独立记录为新批次行并继承历史填报
             res2 = db.sync_ledger_entries(
                 "2026-11-09",
                 "w2",
@@ -320,25 +303,22 @@ class CodeChangeReportTest(unittest.TestCase):
                     {"project_id": "app-1", "project_name": "项目A", "level": "P0", "item_id": "1.1", "title": "dup issue", "fingerprint": "fp-same"},
                 ],
             )
+            self.assertEqual(res2["inserted"], 1)
             self.assertEqual(res2["inherited"], 1)
-            rows2 = {r["fingerprint"]: r for r in db.list_ledger_entries()}
-            self.assertEqual(len(rows2), 2)
-            self.assertEqual(rows2["fp-same"]["level"], "P0")
-            self.assertEqual(rows2["fp-same"]["occurrence_count"], 1)
-            self.assertEqual(rows2["fp-same"]["occurrence_dates"], "2026-11-02、2026-11-09")
+            rows_w2 = {r["fingerprint"]: r for r in db.list_ledger_entries(batch="2026-11-09 / w2")}
+            self.assertEqual(rows_w2["fp-same"]["level"], "P0")
 
-            # 3. 软删除后，即使后续批次以不同等级重现，也应继续跳过不拉回
-            db.delete_ledger_entries([rows2["fp-same"]["id"]], deleted_by="admin")
+            # 3. 软删除某批次记录后，重新同步该批次不会再次拉回
+            db.delete_ledger_entries([rows_w2["fp-same"]["id"]], deleted_by="admin")
             res3 = db.sync_ledger_entries(
-                "2026-11-16",
-                "w3",
+                "2026-11-09",
+                "w2",
                 [
-                    {"project_id": "app-1", "project_name": "项目A", "level": "P1", "item_id": "1.1", "title": "dup issue", "fingerprint": "fp-same"},
+                    {"project_id": "app-1", "project_name": "项目A", "level": "P0", "item_id": "1.1", "title": "dup issue", "fingerprint": "fp-same"},
                 ],
             )
             self.assertEqual(res3["skipped_deleted"], 1)
-            rows3 = {r["fingerprint"]: r for r in db.list_ledger_entries()}
-            self.assertNotIn("fp-same", rows3)
+            self.assertEqual(len(db.list_ledger_entries(batch="2026-11-09 / w2")), 0)
 
 
 if __name__ == "__main__":

@@ -589,7 +589,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
           )}
         </div>
 
-        {/* 18 列标准台账表（含应用、代码地址、分支、问题出现次数与日期） */}
+        {/* 16 列标准台账表（含应用、代码地址、分支） */}
         <div className="table-wrap">
           <table>
             <thead>
@@ -625,8 +625,6 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                 <th style={{ minWidth: 130 }}>检查项</th>
                 <th style={{ width: 72 }}>问题等级</th>
                 <th style={{ minWidth: 260 }}>问题明细</th>
-                <th className="num" style={{ width: 96 }}>问题出现次数</th>
-                <th style={{ minWidth: 145 }}>问题出现日期</th>
                 <th style={{ width: 84 }}>是否需整改</th>
                 <th style={{ minWidth: 122 }}>整改计划完成时间</th>
                 <th style={{ width: 92 }}>是否整改完成</th>
@@ -642,8 +640,6 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                   it.is_fixed !== "是" &&
                   Boolean(it.planned_due_date) &&
                   it.planned_due_date < today;
-                const occCount = it.occurrence_count ?? 0;
-                const occDates = it.occurrence_dates || it.run_date || "—";
                 return (
                   <tr key={it.id} style={{ opacity: it.need_fix === "否" ? 0.65 : 1 }}>
                     {isAdmin && (
@@ -728,21 +724,6 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                         </div>
                       )}
                     </td>
-                    <td className="num" title="首次出现计为 0，后续合格周期批次重复出现时逐次 +1">
-                      <span
-                        className="chip"
-                        style={
-                          occCount > 0
-                            ? { borderColor: "var(--warning)", color: "var(--warning)", fontWeight: 600 }
-                            : undefined
-                        }
-                      >
-                        {occCount}
-                      </span>
-                    </td>
-                    <td style={{ whiteSpace: "normal", maxWidth: 185, fontSize: 12, fontVariantNumeric: "tabular-nums" }} title={occDates}>
-                      {occDates}
-                    </td>
                     <td>
                       <span className="chip">
                         <span
@@ -820,7 +801,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
               })}
               {pagedItems.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 20 : 19} className="muted" style={{ textAlign: "center", padding: 28 }}>
+                  <td colSpan={isAdmin ? 18 : 17} className="muted" style={{ textAlign: "center", padding: 28 }}>
                     {loading ? "正在加载台账记录…" : "暂无符合条件的台账记录"}
                   </td>
                 </tr>

@@ -3792,15 +3792,13 @@ LEDGER_HEADERS: list[str] = [
     "检查项",
     "问题等级",
     "问题明细",
-    "问题出现次数",
-    "问题出现日期",
     "是否需整改",
     "整改计划完成时间",
     "是否整改完成",
     "整改实际完成时间",
     "备注",
 ]
-LEDGER_COL_WIDTHS: list[float] = [8, 25, 24, 18, 38, 13, 12, 13, 22, 10, 52, 13, 24, 12, 16, 13, 16, 28]
+LEDGER_COL_WIDTHS: list[float] = [8, 25, 24, 18, 38, 13, 12, 13, 22, 10, 52, 12, 16, 13, 16, 28]
 
 
 def _sync_runs_to_ledger(
@@ -3971,8 +3969,6 @@ def _ledger_rows_for_export(items: list[dict]) -> list[list[object]]:
             item_label,
             it.get("level", ""),
             it.get("detail", ""),
-            int(it.get("occurrence_count") or 0),
-            it.get("occurrence_dates") or it.get("run_date", ""),
             it.get("need_fix", "是"),
             it.get("planned_due_date", ""),
             it.get("is_fixed", "否"),

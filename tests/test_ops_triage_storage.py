@@ -739,14 +739,13 @@ class OpsTriageStorageTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(docx_raw.startswith(b"PK\x03\x04"))
 
-        # 3. 验证代码检查记录台账：按应用相对周次周期生成、单行合并累加出现次数/日期、18列导出、按批次导入及墓碑软删除
+        # 3. 验证代码检查记录台账：按批次独立入账（无周频次过滤）、自动继承历史人工填报、16列导出、按批次导入及软删除
         self.assertEqual(platform_db.calc_planned_due_date("2026-11-30", "P0"), "2026-12-07")
         self.assertEqual(platform_db.calc_planned_due_date("2026-11-30", "P1"), "2026-12-14")
         self.assertEqual(platform_db.calc_planned_due_date("2026-11-30", "P2"), "2026-12-21")
 
-        # setUp 写入了 3 个不同自然周的批次：2025-01-01(W1)、2026-11-20(W99 奇)、2026-11-23(W100 偶)
-        # 同周多批次自动去重：P0 命中 3 周(occ=2)，P1 仅在奇数周 W1/W99 命中(occ=1)
-        code, led = sa.request("GET", "/api/ledger")
+        # 按指定批次查询 2026-11-24 / cur5：完整包含该批次的 P0 和 P1 两条记录
+        code, led = sa.request("GET", "/api/ledger?batch=2026-11-24%20/%20cur5")
         self.assertEqual(code, 200)
         self.assertEqual(len(led["items"]), 2)
         p0_row = next(x for x in led["items"] if x["level"] == "P0")
@@ -755,12 +754,9 @@ class OpsTriageStorageTests(unittest.TestCase):
         self.assertEqual(p0_row["app_name"], "a")
         self.assertEqual(p0_row["git_url"], "https://git.example.com/a.git")
         self.assertEqual(p0_row["branch"], "main")
-        self.assertEqual(p0_row["occurrence_count"], 2)
-        self.assertEqual(p0_row["occurrence_dates"], "2025-01-01、2026-11-20、2026-11-23")
-        self.assertEqual(p1_row["occurrence_count"], 1)
-        self.assertEqual(p1_row["occurrence_dates"], "2025-01-01、2026-11-20")
         self.assertEqual(p0_row["need_fix"], "是")
         self.assertEqual(p0_row["is_fixed"], "否")
+        self.assertEqual(p1_row["level"], "P1")
 
         # 人工修改计划时间、标记完成与备注
         code, upd = sa.request("POST", f"/api/ledger/{p0_row['id']}/update", {
@@ -773,36 +769,32 @@ class OpsTriageStorageTests(unittest.TestCase):
         self.assertEqual(upd["item"]["is_fixed"], "是")
         self.assertEqual(upd["item"]["planned_due_date"], "2026-12-05")
 
-        # 写入相对第 101 周（奇数周）批次 2026-12-01 / cur6：P0 与 P1 均命中单行合并并累加次数，P0 保留人工填报
+        # 写入新批次 2026-12-01 / cur6：P0 与 P1 均完整入账，且 P0 自动继承历史人工填报
         self._seed_run("2026-12-01", "cur6", include_report=True)
-        code, led_w101 = sa.request("GET", "/api/ledger")
+        code, led_cur6 = sa.request("GET", "/api/ledger?batch=2026-12-01%20/%20cur6")
         self.assertEqual(code, 200)
-        self.assertEqual(len(led_w101["items"]), 2)
-        p0_w101 = next(x for x in led_w101["items"] if x["level"] == "P0")
-        p1_w101 = next(x for x in led_w101["items"] if x["level"] == "P1")
-        self.assertEqual(p0_w101["batch_key"], "2026-12-01 / cur6")
-        self.assertEqual(p0_w101["occurrence_count"], 3)
-        self.assertEqual(p0_w101["occurrence_dates"], "2025-01-01、2026-11-20、2026-11-23、2026-12-01")
-        self.assertEqual(p0_w101["planned_due_date"], "2026-12-05")
-        self.assertEqual(p0_w101["is_fixed"], "是")
-        self.assertEqual(p0_w101["actual_fix_date"], "2026-12-01")
-        self.assertEqual(p0_w101["remark"], "已补充鉴权注解并通过复测")
-        self.assertEqual(p1_w101["batch_key"], "2026-12-01 / cur6")
-        self.assertEqual(p1_w101["occurrence_count"], 2)
-        self.assertEqual(p1_w101["occurrence_dates"], "2025-01-01、2026-11-20、2026-12-01")
+        self.assertEqual(len(led_cur6["items"]), 2)
+        p0_cur6 = next(x for x in led_cur6["items"] if x["level"] == "P0")
+        p1_cur6 = next(x for x in led_cur6["items"] if x["level"] == "P1")
+        self.assertEqual(p0_cur6["batch_key"], "2026-12-01 / cur6")
+        self.assertEqual(p0_cur6["planned_due_date"], "2026-12-05")
+        self.assertEqual(p0_cur6["is_fixed"], "是")
+        self.assertEqual(p0_cur6["actual_fix_date"], "2026-12-01")
+        self.assertEqual(p0_cur6["remark"], "已补充鉴权注解并通过复测")
+        self.assertEqual(p1_cur6["batch_key"], "2026-12-01 / cur6")
+        self.assertEqual(p1_cur6["planned_due_date"], platform_db.calc_planned_due_date("2026-12-01", "P1"))
 
-        # 写入相对第 102 周（偶数周）批次 2026-12-08 / cur7：P0 累加至 4，P1 偶数周不记录（保持 2 且批次仍为 cur6）
+        # 写入下一周新批次 2026-12-08 / cur7：不做偶数周跳过，P0 与 P1 均正常入账
         self._seed_run("2026-12-08", "cur7", include_report=True)
-        code, led_w102 = sa.request("GET", "/api/ledger")
+        code, led_cur7 = sa.request("GET", "/api/ledger?batch=2026-12-08%20/%20cur7")
         self.assertEqual(code, 200)
-        p0_w3 = next(x for x in led_w102["items"] if x["level"] == "P0")
-        p1_w3 = next(x for x in led_w102["items"] if x["level"] == "P1")
-        self.assertEqual(p0_w3["occurrence_count"], 4)
-        self.assertEqual(p0_w3["occurrence_dates"], "2025-01-01、2026-11-20、2026-11-23、2026-12-01、2026-12-08")
-        self.assertEqual(p1_w3["batch_key"], "2026-12-01 / cur6")
-        self.assertEqual(p1_w3["occurrence_count"], 2)
+        self.assertEqual(len(led_cur7["items"]), 2)
+        p0_w3 = next(x for x in led_cur7["items"] if x["level"] == "P0")
+        p1_w3 = next(x for x in led_cur7["items"] if x["level"] == "P1")
+        self.assertEqual(p0_w3["batch_key"], "2026-12-08 / cur7")
+        self.assertEqual(p1_w3["batch_key"], "2026-12-08 / cur7")
 
-        # 导出 Excel (.xlsx) 并核对 18 列模板表头完全一致（含问题出现次数与问题出现日期）
+        # 导出 Excel (.xlsx) 并核对 16 列标准表头完全一致（不含问题出现次数与问题出现日期）
         code, xlsx_raw = sa.request_raw("GET", "/api/ledger/export?format=xlsx&batch=2026-12-08%20/%20cur7&level=P0")
         self.assertEqual(code, 200)
         self.assertTrue(xlsx_raw.startswith(b"PK\x03\x04"))
@@ -810,37 +802,36 @@ class OpsTriageStorageTests(unittest.TestCase):
             sheet_xml = xz.read("xl/worksheets/sheet1.xml").decode("utf-8")
             for header in (
                 "序号", "检查批次号", "项目名称", "应用", "代码地址", "分支", "项目经理", "质量八性", "检查项",
-                "问题等级", "问题明细", "问题出现次数", "问题出现日期", "是否需整改", "整改计划完成时间",
+                "问题等级", "问题明细", "是否需整改", "整改计划完成时间",
                 "是否整改完成", "整改实际完成时间", "备注",
             ):
                 self.assertIn(header, sheet_xml)
+            self.assertNotIn("问题出现次数", sheet_xml)
             self.assertIn("https://git.example.com/a.git", sheet_xml)
             self.assertIn("已补充鉴权注解并通过复测", sheet_xml)
-            self.assertIn("2025-01-01、2026-11-20、2026-11-23、2026-12-01、2026-12-08", sheet_xml)
 
         # 4. 验证按批次导入（.xlsx + Excel 序列号日期 & .csv + 斜杠日期）批量修改台账
         import base64
         import xlsx_export
 
         xlsx_headers, xlsx_rows = xlsx_export.parse_xlsx_bytes(xlsx_raw)
+        self.assertEqual(len(xlsx_headers), 16)
         self.assertEqual(len(xlsx_rows), 1)
-        # 构造一个修改后的 .xlsx（批量修改 P1 行，测试 Excel 日期序列号 46365 -> 2026-12-09）
+        # 构造一个修改后的 .xlsx（批量修改 cur6 的 P1 行，测试 Excel 日期序列号 46365 -> 2026-12-09）
         mod_xlsx = xlsx_export.build_xlsx_bytes(
             xlsx_headers,
             [[
                 1,
                 "2026-12-01 / cur6",
-                p1_w3["project_name"],
-                p1_w3["app_name"],
-                p1_w3["git_url"],
-                p1_w3["branch"],
-                p1_w3["owner"],
-                p1_w3["dimension"],
-                f"{p1_w3['item_id']} {p1_w3['item_name']}".strip(),
+                p1_cur6["project_name"],
+                p1_cur6["app_name"],
+                p1_cur6["git_url"],
+                p1_cur6["branch"],
+                p1_cur6["owner"],
+                p1_cur6["dimension"],
+                f"{p1_cur6['item_id']} {p1_cur6['item_name']}".strip(),
                 "P1",
-                p1_w3["detail"],
-                p1_w3["occurrence_count"],
-                p1_w3["occurrence_dates"],
+                p1_cur6["detail"],
                 "是",
                 "46365",
                 "是",
@@ -869,7 +860,7 @@ class OpsTriageStorageTests(unittest.TestCase):
         # 测试 CSV 导入批量修改备注（空计划时间不清空原有日期）
         csv_body = (
             "检查批次号,项目名称,检查项,问题等级,问题明细,是否需整改,整改计划完成时间,是否整改完成,整改实际完成时间,备注\n"
-            f"2026-12-01 / cur6,{p1_w3['project_name']},{p1_w3['item_id']},P1,{p1_w3['detail']},否,,是,2026-12-04,CSV二次修订备注\n"
+            f"2026-12-01 / cur6,{p1_cur6['project_name']},{p1_cur6['item_id']},P1,{p1_cur6['detail']},否,,是,2026-12-04,CSV二次修订备注\n"
         )
         code, imp_csv = sa.request("POST", "/api/ledger/import", {
             "batch": "2026-12-01 / cur6",
@@ -886,24 +877,22 @@ class OpsTriageStorageTests(unittest.TestCase):
         self.assertEqual(p1_csv["actual_fix_date"], "2026-12-04")
         self.assertEqual(p1_csv["remark"], "CSV二次修订备注")
 
-        # 5. 验证单条删除、批量删除、墓碑标记（后续新批次同步不再拉回）与普通用户 403 鉴权
+        # 5. 验证单条删除与批量删除（同批次强制重新同步不会拉回已删记录）
         code, del1 = sa.request("POST", f"/api/ledger/{p0_w3['id']}/delete", {})
         self.assertEqual(code, 200)
         self.assertEqual(del1["deleted"], 1)
-        # 写入第 4 周新批次 2026-12-15 / cur8 并强制同步，已删除的 P0 不应重新出现
-        self._seed_run("2026-12-15", "cur8", include_report=True)
         code, sync_res = sa.request("POST", "/api/ledger/sync", {})
         self.assertEqual(code, 200)
         self.assertGreaterEqual(sync_res["skipped_deleted"], 1)
-        code, after_del = sa.request("GET", "/api/ledger")
+        code, after_del = sa.request("GET", "/api/ledger?batch=2026-12-08%20/%20cur7")
         self.assertEqual(code, 200)
         self.assertEqual([x["level"] for x in after_del["items"]], ["P1"])
 
-        # 批量删除剩余 P1
+        # 批量删除 cur7 剩余 P1
         code, del_batch = sa.request("POST", "/api/ledger/batch-delete", {"ids": [p1_w3["id"]]})
         self.assertEqual(code, 200)
         self.assertEqual(del_batch["deleted"], 1)
-        code, after_batch_del = sa.request("GET", "/api/ledger")
+        code, after_batch_del = sa.request("GET", "/api/ledger?batch=2026-12-08%20/%20cur7")
         self.assertEqual(code, 200)
         self.assertEqual(len(after_batch_del["items"]), 0)
 
