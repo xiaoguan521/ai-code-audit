@@ -181,6 +181,9 @@ export function RunsPage({ currentUser, onOpenReport, onScanStarted, onFixProjec
     });
   }, [projects, statusFilter, errCatFilter, deptFilter, query]);
 
+  const activeDate = selected?.date || detail?.date || "";
+  const activeRunId = selected?.run_id || detail?.run_id || "";
+
   const handleRetryProjects = async (pids: string[]) => {
     if (pids.length === 0) return;
     setActionBusy(true);
@@ -190,6 +193,7 @@ export function RunsPage({ currentUser, onOpenReport, onScanStarted, onFixProjec
         only: pids,
         fast: detail?.report_mode === "fast",
         dry_run: false,
+        ...(activeDate && activeRunId ? { target_date: activeDate, target_run_id: activeRunId } : {}),
       });
       if (onScanStarted) onScanStarted(res.task_id);
     } catch (err) {
@@ -198,9 +202,6 @@ export function RunsPage({ currentUser, onOpenReport, onScanStarted, onFixProjec
       setActionBusy(false);
     }
   };
-
-  const activeDate = selected?.date || detail?.date || "";
-  const activeRunId = selected?.run_id || detail?.run_id || "";
 
   const handleMarkAborted = async () => {
     if (!detail || !activeDate || !activeRunId) return;
@@ -456,7 +457,7 @@ export function RunsPage({ currentUser, onOpenReport, onScanStarted, onFixProjec
                 {failedProjects.length > 0 && (
                   <button
                     className="btn"
-                    disabled={actionBusy}
+                    disabled={actionBusy || detail.status === "running"}
                     onClick={() => void handleRetryProjects(failedProjects.map((p) => p.project_id))}
                   >
                     <RotateCcw size={14} /> 重跑失败项 ({failedProjects.length})
@@ -749,7 +750,7 @@ export function RunsPage({ currentUser, onOpenReport, onScanStarted, onFixProjec
                               <button
                                 className="btn"
                                 style={{ padding: "3px 9px", fontSize: 12 }}
-                                disabled={actionBusy}
+                                disabled={actionBusy || detail.status === "running"}
                                 onClick={() => void handleRetryProjects([p.project_id])}
                               >
                                 <RotateCcw size={12} /> 重跑

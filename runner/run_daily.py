@@ -1022,8 +1022,8 @@ def scan_project(p: dict, settings: dict, run_date: str, args,
     work = Path(settings["workdir"]) / pid
     output = Path(settings["output_dir"])
     run_id = getattr(args, "run_id", None) or uuid.uuid4().hex
-    report_dir = output / "reports" / run_date / run_id
-    result_dir = output / "results" / run_date / run_id
+    report_dir = (output / "reports" / run_date) if run_id == "default" else (output / "reports" / run_date / run_id)
+    result_dir = (output / "results" / run_date) if run_id == "default" else (output / "results" / run_date / run_id)
     state_file = output / "state" / f"{pid}.json"
     metrics = {"stages_seconds": {}}
     report_mode = "fast" if settings.get("fast_mode", False) else "standard"
@@ -1475,9 +1475,13 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--summary-only", action="store_true", help="仅汇总所选项目最近一次 Markdown 报告")
     ap.add_argument("--date", help="覆盖运行日期 YYYY-MM-DD（补跑用）")
+    ap.add_argument("--update-run-id", help="原地更新已有批次的 run_id（沿用原日期，保留已成功项目并合并重跑结果）")
     args = ap.parse_args()
     if args.summary_only and args.dry_run:
         log("拒绝启动：--summary-only 不能与 --dry-run 同时使用")
+        return 2
+    if args.update_run_id and args.dry_run:
+        log("拒绝启动：--update-run-id 不能与 --dry-run 同时使用")
         return 2
     if args.resume and args.force_full:
         log("拒绝启动：--resume 不能与 --force-full 同时使用")
@@ -1543,38 +1547,138 @@ def main() -> int:
         except ValueError as exc:
             log(f"拒绝启动：{exc}")
             return 2
-    run_date = args.date or now().date().isoformat()
-    try:
-        dt.date.fromisoformat(run_date)
-    except ValueError:
-        log("拒绝启动：日期必须为 YYYY-MM-DD")
-        return 2
-    args.run_id = now().strftime("%H%M%S") + "-" + uuid.uuid4().hex[:10]
     outdir = Path(settings["output_dir"])
     skill_override = outdir / "state" / "prompts" / "SKILL.md"
     if skill_override.is_file() and isinstance(settings.get("agent"), dict):
         settings["agent"].setdefault("skill_override_file", str(skill_override.resolve()))
-    runlog = outdir / "results" / run_date / args.run_id / "_run.json"
+    updating_existing = bool(args.update_run_id and str(args.update_run_id).strip())
+    existing_run_data: dict = {}
+    existing_order: list[str] = []
+    preserved_by_pid: dict[str, dict] = {}
+    prev_ok_pids: set[str] = set()
+    if updating_existing:
+        target_rid = str(args.update_run_id).strip()
+        if target_rid in {".", ".."} or "/" in target_rid or "\\" in target_rid:
+            log("拒绝启动：--update-run-id 格式非法")
+            return 2
+        if args.date:
+            run_date = args.date
+        else:
+            # 若未显式传 --date，自动在 results/<YYYY-MM-DD>/<run_id>/_run.json 中定位原批次日期
+            results_root = outdir / "results"
+            matched_dates: list[str] = []
+            if results_root.is_dir():
+                for d_dir in sorted(results_root.iterdir(), reverse=True):
+                    if not d_dir.is_dir():
+                        continue
+                    cand = (d_dir / "_run.json") if target_rid == "default" else (d_dir / target_rid / "_run.json")
+                    if cand.is_file():
+                        matched_dates.append(d_dir.name)
+            if not matched_dates:
+                log(f"拒绝启动：未找到待更新的批次 {target_rid}")
+                return 2
+            run_date = matched_dates[0]
+        try:
+            dt.date.fromisoformat(run_date)
+        except ValueError:
+            log("拒绝启动：日期必须为 YYYY-MM-DD")
+            return 2
+        runlog = (outdir / "results" / run_date / "_run.json") if target_rid == "default" else (
+            outdir / "results" / run_date / target_rid / "_run.json"
+        )
+        if not runlog.is_file():
+            log(f"拒绝启动：未找到待更新的批次记录 {run_date}/{target_rid}")
+            return 2
+        try:
+            loaded = json.loads(runlog.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log(f"拒绝启动：无法读取原批次记录 {run_date}/{target_rid}（{exc}）")
+            return 2
+        if not isinstance(loaded, dict):
+            log(f"拒绝启动：原批次记录格式非法 {run_date}/{target_rid}")
+            return 2
+        if loaded.get("status") == "running":
+            log(f"拒绝启动：批次 {run_date}/{target_rid} 正在运行中，无法并发重跑")
+            return 2
+        existing_run_data = loaded
+        args.run_id = target_rid
+        retry_id_set = set(ids)
+        for rec in existing_run_data.get("projects") or []:
+            if not isinstance(rec, dict):
+                continue
+            rpid = str(rec.get("project_id") or "")
+            if not rpid:
+                continue
+            if rpid not in existing_order:
+                existing_order.append(rpid)
+            if rec.get("status") == "ok":
+                prev_ok_pids.add(rpid)
+            if rpid not in retry_id_set:
+                preserved_by_pid[rpid] = rec
+    else:
+        run_date = args.date or now().date().isoformat()
+        try:
+            dt.date.fromisoformat(run_date)
+        except ValueError:
+            log("拒绝启动：日期必须为 YYYY-MM-DD")
+            return 2
+        args.run_id = now().strftime("%H%M%S") + "-" + uuid.uuid4().hex[:10]
+        runlog = outdir / "results" / run_date / args.run_id / "_run.json"
+
+    all_order = list(existing_order) + [pid for pid in ids if pid not in set(existing_order)]
+    report_dir = (outdir / "reports" / run_date) if args.run_id == "default" else (outdir / "reports" / run_date / args.run_id)
     report_mode = "fast" if settings.get("fast_mode", False) else "standard"
     mode_label = "汇总已有报告" if args.summary_only else f"报告模式 {report_mode}"
-    log(f"开始 {run_date}：{len(projects)} 个项目，并发 {parallel}，{mode_label}，"
-        f"Git 快照 {snapshot_text(snapshot_at)}，运行编号 {args.run_id}")
-    progress = {"date": run_date, "run_id": args.run_id, "started_at": now().isoformat(),
-                "status": "running", "finished_at": None, "projects": [], "pending_projects": ids.copy(),
-                "snapshot_at": snapshot_text(snapshot_at), "snapshot_method": SNAPSHOT_METHOD}
-    triggered_by = os.environ.get("AUDIT_TRIGGERED_BY", "").strip()
-    trigger_kind = os.environ.get("AUDIT_TRIGGER", "").strip()
-    if triggered_by:
-        progress["triggered_by"] = triggered_by
-    if trigger_kind:
-        progress["trigger"] = trigger_kind
-    if not args.summary_only:
-        progress["report_mode"] = report_mode
+    if updating_existing:
+        log(f"原地重跑 {run_date}/{args.run_id}：本次重跑 {len(projects)} 个项目（保留原批次其余 {len(preserved_by_pid)} 个项目），"
+            f"并发 {parallel}，{mode_label}，Git 快照 {snapshot_text(snapshot_at)}，运行编号 {args.run_id}")
+        progress = dict(existing_run_data)
+        progress.update({
+            "date": run_date,
+            "run_id": args.run_id,
+            "started_at": existing_run_data.get("started_at") or now().isoformat(),
+            "retried_at": now().isoformat(),
+            "retry_count": int(existing_run_data.get("retry_count") or 0) + 1,
+            "status": "running",
+            "finished_at": None,
+            "projects": [preserved_by_pid[pid] for pid in all_order if pid in preserved_by_pid],
+            "pending_projects": ids.copy(),
+        })
+        progress.pop("aborted_at", None)
+        progress.pop("aborted_reason", None)
+        if not progress.get("snapshot_at"):
+            progress["snapshot_at"] = snapshot_text(snapshot_at)
+            progress["snapshot_method"] = SNAPSHOT_METHOD
+        if not args.summary_only and not progress.get("report_mode"):
+            progress["report_mode"] = report_mode
+    else:
+        log(f"开始 {run_date}：{len(projects)} 个项目，并发 {parallel}，{mode_label}，"
+            f"Git 快照 {snapshot_text(snapshot_at)}，运行编号 {args.run_id}")
+        progress = {"date": run_date, "run_id": args.run_id, "started_at": now().isoformat(),
+                    "status": "running", "finished_at": None, "projects": [], "pending_projects": ids.copy(),
+                    "snapshot_at": snapshot_text(snapshot_at), "snapshot_method": SNAPSHOT_METHOD}
+        triggered_by = os.environ.get("AUDIT_TRIGGERED_BY", "").strip()
+        trigger_kind = os.environ.get("AUDIT_TRIGGER", "").strip()
+        if triggered_by:
+            progress["triggered_by"] = triggered_by
+        if trigger_kind:
+            progress["trigger"] = trigger_kind
+        if not args.summary_only:
+            progress["report_mode"] = report_mode
+
+    def _merge_projects(done_map: dict[str, dict]) -> list[dict]:
+        merged: list[dict] = []
+        for pid in all_order:
+            if pid in done_map:
+                merged.append(done_map[pid])
+            elif pid in preserved_by_pid:
+                merged.append(preserved_by_pid[pid])
+        return merged
+
     write_json_atomic(runlog, progress, mode=0o600)
     completed = {}
     batch_timed_out = False
     if args.summary_only:
-        report_dir = outdir / "reports" / run_date / args.run_id
         for p in projects:
             pid = p["project_id"]
             rec = {"project_id": pid, "project_name": p.get("project_name", pid),
@@ -1596,7 +1700,7 @@ def main() -> int:
             except (OSError, ValueError, KeyError, RuntimeError):
                 rec["error"] = "没有可用的最近项目报告或项目正在扫描"
             completed[pid] = rec
-        progress["projects"] = [completed[pid] for pid in ids]
+        progress["projects"] = _merge_projects(completed)
         progress["pending_projects"] = []
         write_json_atomic(runlog, progress, mode=0o600)
     else:
@@ -1647,18 +1751,17 @@ def main() -> int:
                            "status": "error", "error": str(exc)[:800]}
                     log(f"{p['project_id']}: 工作线程失败 {exc}")
                 completed[p["project_id"]] = rec
-                progress["projects"] = [completed[pid] for pid in ids if pid in completed]
+                progress["projects"] = _merge_projects(completed)
                 progress["pending_projects"] = [pid for pid in ids if pid not in completed]
                 write_json_atomic(runlog, progress, mode=0o600)
         else:
             executor.shutdown(wait=True)
         progress["paused"] = False
-        progress["projects"] = [completed[pid] for pid in ids if pid in completed]
+        progress["projects"] = _merge_projects(completed)
         progress["pending_projects"] = [pid for pid in ids if pid not in completed]
         write_json_atomic(runlog, progress, mode=0o600)
     recs = progress["projects"]
     if not args.dry_run:
-        report_dir = outdir / "reports" / run_date / args.run_id
         summary_settings = settings
         if batch_timed_out:
             # 批次已超时：孤儿线程可能占着模型名额，汇总只等 1 秒；拿不到
@@ -1688,8 +1791,23 @@ def main() -> int:
                 pdb = platform_db.PlatformDB(db_file)
                 smtp_cfg = pdb.get_smtp_config(include_password=False)
                 if smtp_cfg.get("enabled") and smtp_cfg.get("auto_send_on_batch", True):
-                    mail_res = mailer.dispatch_batch_emails(outdir, run_date, args.run_id, pdb)
-                    log(f"邮件自动投递完成：成功 {mail_res.get('sent', 0)}，失败 {mail_res.get('failed', 0)}，跳过 {mail_res.get('skipped', 0)}")
+                    if updating_existing:
+                        newly_ok_pids = {
+                            pid for pid in ids
+                            if completed.get(pid, {}).get("status") == "ok" and pid not in prev_ok_pids
+                        }
+                        if newly_ok_pids:
+                            mail_res = mailer.dispatch_batch_emails(
+                                outdir, run_date, args.run_id, pdb,
+                                only_project_ids=newly_ok_pids,
+                                include_summary=(len(prev_ok_pids) == 0),
+                            )
+                            log(f"原地重跑补发邮件完成（仅新成功 {len(newly_ok_pids)} 项）：成功 {mail_res.get('sent', 0)}，失败 {mail_res.get('failed', 0)}，跳过 {mail_res.get('skipped', 0)}")
+                        else:
+                            log("原地重跑无新增成功项目，跳过邮件自动投递")
+                    else:
+                        mail_res = mailer.dispatch_batch_emails(outdir, run_date, args.run_id, pdb)
+                        log(f"邮件自动投递完成：成功 {mail_res.get('sent', 0)}，失败 {mail_res.get('failed', 0)}，跳过 {mail_res.get('skipped', 0)}")
             except Exception as exc:
                 log(f"邮件自动投递异常（不影响扫描结果）：{type(exc).__name__}: {exc}")
     failed = [rec for rec in recs if rec["status"] == "error"]

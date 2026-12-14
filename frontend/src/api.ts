@@ -781,6 +781,8 @@ export const api = {
     dry_run?: boolean;
     summary_only?: boolean;
     snapshot_at?: string;
+    target_date?: string;
+    target_run_id?: string;
   }) =>
     request<{ task_id: string; status: string; command: string }>("/api/scans", {
       method: "POST",

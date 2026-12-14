@@ -302,6 +302,8 @@ def dispatch_batch_emails(
     force: bool = False,
     only_email: str | None = None,
     only_type: str | None = None,
+    only_project_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    include_summary: bool = True,
 ) -> dict:
     """按项目负责人聚合发送本批次审查结果邮件（含 .docx/.md 附件）及管理层 Word 汇总邮件。"""
     cfg = db.get_smtp_config(include_password=True)
@@ -336,6 +338,11 @@ def dispatch_batch_emails(
     max_mb = int(cfg.get("max_attach_mb") or 15)
     portal_url = str(cfg.get("portal_url") or "").strip().rstrip("/")
     target_email_lower = (only_email or "").strip().lower()
+    allowed_pids: set[str] | None = None
+    if only_project_ids is not None:
+        allowed_pids = {str(pid).strip() for pid in only_project_ids if str(pid).strip()}
+        if not allowed_pids:
+            return {"ok": True, "sent": 0, "failed": 0, "skipped": 0, "details": []}
 
     # 构建待发队列：[(recipient_email, recipient_name, recipient_type, pids, subject, msg, att_names)]
     queue: list[tuple[str, str, str, list[str], str, EmailMessage, list[str]]] = []
@@ -346,7 +353,11 @@ def dispatch_batch_emails(
             u_email = str(u.get("email") or "").strip()
             if target_email_lower and u_email.lower() != target_email_lower:
                 continue
-            owned = [p for p in projects if platform_db.owner_matches_user(u, p.get("owner"))]
+            owned = [
+                p for p in projects
+                if (allowed_pids is None or str(p.get("project_id") or "") in allowed_pids)
+                and platform_db.owner_matches_user(u, p.get("owner"))
+            ]
             if not owned:
                 continue
             mode = str(u.get("email_notify") or "batch")
@@ -376,7 +387,7 @@ def dispatch_batch_emails(
     cc_raw = str(cfg.get("summary_cc_emails") or "").strip()
     cc_emails = [e.strip() for e in re.split(r"[;,，、\s]+", cc_raw) if e.strip()]
     ok_projects = [p for p in projects if p.get("status") == "ok"]
-    if only_type in (None, "", "summary") and cc_emails and ok_projects:
+    if include_summary and only_type in (None, "", "summary") and cc_emails and ok_projects:
         summary_md_file = rep_dir / "_summary.md"
         if summary_md_file.is_file():
             summary_md = summary_md_file.read_text(encoding="utf-8", errors="replace")

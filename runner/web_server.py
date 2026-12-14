@@ -1687,6 +1687,165 @@ def _collect_week_analyses(
     }
 
 
+def _collect_initial_level_counts(
+    output_dir: Path,
+    checklist: dict,
+    catalog: dict[str, dict],
+    end_str: str,
+    target_pids: set[str],
+    *,
+    cur_by_pid: dict[str, dict] | None = None,
+    prev_by_pid: dict[str, dict] | None = None,
+) -> dict[str, dict[str, int]]:
+    """按应用各自首次成功扫描所在自然周（<= end_str，周内取最新成功批次）收集初始各等级问题数。"""
+    import adapters.summary as summary_adapter
+
+    if not target_pids:
+        return {}
+    runs = _discover_runs(output_dir)
+    # _discover_runs 按时间倒序，反转后按正序（最早 -> 最晚）扫描，找到每个 pid 的最早成功自然周及该周最新成功批次
+    first_week_by_pid: dict[str, tuple[int, int]] = {}
+    chosen_by_pid: dict[str, tuple[str, str, dict]] = {}
+
+    for r in reversed(runs):
+        d_str = str(r.get("date") or "")
+        rid = str(r.get("run_id") or "")
+        if not d_str or not rid or d_str > end_str:
+            continue
+        try:
+            iso = dt.date.fromisoformat(d_str).isocalendar()
+            wk_key = (iso.year, iso.week)
+        except ValueError:
+            continue
+        run_data = _read_json(_resolve_run_file(output_dir, d_str, rid))
+        if not isinstance(run_data, dict):
+            continue
+        for rec in run_data.get("projects") or []:
+            if rec.get("status") != "ok":
+                continue
+            pid = str(rec.get("project_id") or "")
+            if pid not in target_pids:
+                continue
+            prev_wk = first_week_by_pid.get(pid)
+            if prev_wk is None:
+                first_week_by_pid[pid] = wk_key
+                chosen_by_pid[pid] = (d_str, rid, rec)
+            elif wk_key == prev_wk:
+                chosen_by_pid[pid] = (d_str, rid, rec)
+
+    cur_map = cur_by_pid or {}
+    prev_map = prev_by_pid or {}
+    out: dict[str, dict[str, int]] = {}
+    for pid in target_pids:
+        chosen = chosen_by_pid.get(pid)
+        if not chosen:
+            out[pid] = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+            continue
+        d_str, rid, rec = chosen
+        cur_a = cur_map.get(pid)
+        if cur_a and cur_a.get("scan_date") == d_str and cur_a.get("run_id") == rid:
+            out[pid] = dict(cur_a["level_counts"])
+            continue
+        prev_a = prev_map.get(pid)
+        if prev_a and prev_a.get("scan_date") == d_str and prev_a.get("run_id") == rid:
+            out[pid] = dict(prev_a["level_counts"])
+            continue
+
+        meta = catalog.get(pid, {})
+        rec_copy = dict(rec)
+        for k in ("project_name", "department", "owner"):
+            if meta.get(k):
+                rec_copy[k] = meta[k]
+        if not rec_copy.get("report_path"):
+            cand = _resolve_report_dir(output_dir, d_str, rid) / f"{pid}.md"
+            if cand.is_file():
+                rec_copy["report_path"] = str(cand)
+        analysis = summary_adapter._analyze_ok_report(rec_copy, checklist)
+        lv_counts = dict(analysis["level_counts"])
+        if sum(lv_counts.values()) == 0:
+            rs = rec_copy.get("report_scores") or {}
+            fb_counts = rs.get("counts") or rs.get("issue_counts") or {}
+            if isinstance(fb_counts, dict):
+                for lv in ("P0", "P1", "P2", "P3"):
+                    if fb_counts.get(lv) is not None:
+                        lv_counts[lv] = int(fb_counts.get(lv) or 0)
+        out[pid] = lv_counts
+    return out
+
+
+def _compile_kw_matcher(kw: str):
+    """纯 ASCII 字母数字词使用非字母数字边界匹配，避免 'ip' 误命中 'JavaScript'/'zip'、'des' 误命中 'design'。"""
+    if kw.isascii() and kw.isalnum():
+        pat = re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])")
+        return lambda text: bool(pat.search(text))
+    return lambda text, _k=kw: _k in text
+
+
+def _aggregate_high_freq_issues(
+    analyses: list[dict],
+    dim_name_map: dict[str, str],
+) -> dict[tuple[str, str, str], dict]:
+    """按 (等级, 维度, 高频问题) 三元组聚合统计，每条问题仅归入首个命中的高频类别。"""
+    import adapters.summary as summary_adapter
+
+    # 单主类归类：避免泛词“硬编码”抢占更具体的“配置/环境硬编码”
+    rules = list(summary_adapter.COMMON_ISSUE_RULES)
+    cred_rule = next((r for r in rules if r[0] == "硬编码/明文凭据"), None)
+    cfg_rule = next((r for r in rules if r[0] == "配置/环境硬编码"), None)
+    raw_matchers: list[tuple[str, tuple[str, ...], str]] = []
+    if cred_rule is not None:
+        specific_cred_kws = tuple(kw for kw in cred_rule[1] if kw != "硬编码")
+        raw_matchers.append((cred_rule[0], specific_cred_kws, cred_rule[2]))
+    if cfg_rule is not None:
+        raw_matchers.append(cfg_rule)
+    if cred_rule is not None:
+        raw_matchers.append((cred_rule[0], ("硬编码",), cred_rule[2]))
+    for r in rules:
+        if r[0] not in ("硬编码/明文凭据", "配置/环境硬编码"):
+            raw_matchers.append(r)
+
+    ordered_matchers = [
+        (cat_name, tuple(_compile_kw_matcher(kw) for kw in kws), desc)
+        for cat_name, kws, desc in raw_matchers
+    ]
+
+    buckets: dict[tuple[str, str, str], dict] = {}
+    valid_levels = {"P0", "P1", "P2", "P3"}
+    for a in analyses:
+        for iss in a.get("issues") or []:
+            lv = str(iss.get("level") or "").upper()
+            if lv not in valid_levels:
+                continue
+            title = str(iss.get("title") or "").strip()
+            if not title:
+                continue
+            title_lower = title.lower()
+            matched_rule = None
+            for cat_name, matchers, desc in ordered_matchers:
+                if any(fn(title_lower) for fn in matchers):
+                    matched_rule = (cat_name, desc)
+                    break
+            if matched_rule is None:
+                continue
+            cat_name, desc = matched_rule
+            item_id = str(iss.get("item_id") or "").strip()
+            dim_id = item_id.split(".", 1)[0].strip() if item_id else ""
+            dim_name = dim_name_map.get(dim_id) or "其他"
+            key = (lv, dim_name, cat_name)
+            entry = buckets.get(key)
+            if entry is None:
+                buckets[key] = {
+                    "level": lv,
+                    "dimension": dim_name,
+                    "category": cat_name,
+                    "description": desc,
+                    "count": 1,
+                }
+            else:
+                entry["count"] += 1
+    return buckets
+
+
 def _build_weekly_cross_batch_summary(
     output_dir: Path,
     checklist: dict,
@@ -1823,14 +1982,33 @@ def _build_weekly_cross_batch_summary(
         )
 
     # ---------- 二、板块维度汇总（环比） ----------
+    initial_lv_by_pid = _collect_initial_level_counts(
+        output_dir,
+        checklist,
+        catalog,
+        end_str,
+        set(cur["by_pid"].keys()),
+        cur_by_pid=cur["by_pid"],
+        prev_by_pid=prev["by_pid"],
+    )
+    levels_order = ("P0", "P1", "P2", "P3")
+    dept_apps: dict[str, list[dict]] = {}
+    proj_apps: dict[str, list[dict]] = {}
+    for a in cur["analyses"]:
+        dept_apps.setdefault(a["department"] or "未分组", []).append(a)
+        proj_apps.setdefault(a["project_group"] or "未归属", []).append(a)
+
+    sorted_depts = sorted(cur["by_dept"].values(), key=lambda x: (-x["count"], x["name"]))
     md.extend([
         "",
-        "## 二、板块维度汇总（较上周变化）",
+        "## 二、板块维度汇总",
+        "",
+        "### 2.1 板块质量指标汇总（较上周变化）",
         "",
         "| 板块 | 应用数 | 平均总分 | 平均安全分 | P0 | P1 | P2 | P3 | 问题合计 | 高风险占比 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
-    for dr in sorted(cur["by_dept"].values(), key=lambda x: (-x["count"], x["name"])):
+    for dr in sorted_depts:
         pr = prev["by_dept"].get(dr["name"]) if has_prev else None
         md.append(
             f"| {_esc_md_cell(dr['name'])} "
@@ -1845,15 +2023,42 @@ def _build_weekly_cross_batch_summary(
             f"| {dr['hr_pct']}%{_fmt_wow_delta_int(dr['hr_pct'], pr['hr_pct'] if pr else None, inline=True)} |"
         )
 
-    # ---------- 三、项目维度汇总（环比） ----------
     md.extend([
         "",
-        "## 三、项目维度汇总（较上周变化）",
+        "### 2.2 板块维度各等级问题解决情况",
+        "",
+        "| 业务板块 | 问题等级 | 初始问题数 | 解决问题总数 | 剩余问题数 |",
+        "|---|:---:|---:|---:|---:|",
+    ])
+    dept_tot_init = 0
+    dept_tot_rem = 0
+    for dr in sorted_depts:
+        grp = dept_apps.get(dr["name"], [])
+        for idx_lv, lv in enumerate(levels_order):
+            init_c = sum(initial_lv_by_pid.get(a["project_id"], {}).get(lv, 0) for a in grp)
+            rem_c = sum(a["level_counts"][lv] for a in grp)
+            solved_c = init_c - rem_c
+            dept_tot_init += init_c
+            dept_tot_rem += rem_c
+            dept_cell = _esc_md_cell(dr["name"]) if idx_lv == 0 else ""
+            md.append(f"| {dept_cell} | {lv} | {init_c} | {solved_c} | {rem_c} |")
+    md.append(f"| **合计** | — | **{dept_tot_init}** | **{dept_tot_init - dept_tot_rem}** | **{dept_tot_rem}** |")
+
+    # ---------- 三、项目维度汇总（环比） ----------
+    sorted_projects = sorted(
+        cur["by_project"].values(),
+        key=lambda x: (x["avg"] is None, x["avg"] if x["avg"] is not None else 99.0, x["name"]),
+    )
+    md.extend([
+        "",
+        "## 三、项目维度汇总",
+        "",
+        "### 3.1 项目质量指标汇总（较上周变化）",
         "",
         "| 项目名称 | 所属板块 | 应用数 | 平均总分 | P0 | P1 | P2 | P3 | 问题合计 |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ])
-    for prj in sorted(cur["by_project"].values(), key=lambda x: (x["avg"] is None, x["avg"] if x["avg"] is not None else 99.0, x["name"])):
+    for prj in sorted_projects:
         p_prj = prev["by_project"].get(prj["name"]) if has_prev else None
         md.append(
             f"| {_esc_md_cell(prj['name'])} | {_esc_md_cell(prj['departments'])} "
@@ -1866,10 +2071,119 @@ def _build_weekly_cross_batch_summary(
             f"| {prj['issues_total']}{_fmt_wow_delta_int(prj['issues_total'], p_prj['issues_total'] if p_prj else None, inline=True)} |"
         )
 
-    # ---------- 四、应用明细对比（环比） ----------
     md.extend([
         "",
-        "## 四、应用质量明细对比（较上周变化）",
+        "### 3.2 项目维度各等级问题解决情况",
+        "",
+        "| 业务板块 | 项目名称 | 问题等级 | 初始问题数 | 解决问题数 | 剩余问题数 |",
+        "|---|---|:---:|---:|---:|---:|",
+    ])
+    proj_tot_init = 0
+    proj_tot_rem = 0
+    for prj in sorted_projects:
+        grp = proj_apps.get(prj["name"], [])
+        for lv in levels_order:
+            init_c = sum(initial_lv_by_pid.get(a["project_id"], {}).get(lv, 0) for a in grp)
+            rem_c = sum(a["level_counts"][lv] for a in grp)
+            solved_c = init_c - rem_c
+            proj_tot_init += init_c
+            proj_tot_rem += rem_c
+            md.append(
+                f"| {_esc_md_cell(prj['departments'])} | {_esc_md_cell(prj['name'])} "
+                f"| {lv} | {init_c} | {solved_c} | {rem_c} |"
+            )
+    md.append(f"| **合计** | — | — | **{proj_tot_init}** | **{proj_tot_init - proj_tot_rem}** | **{proj_tot_rem}** |")
+
+    # ---------- 四、高频风险问题周度变化 TOP 10 ----------
+    dim_name_map = {str(d["id"]): str(d["name"]) for d in checklist["dimensions"]}
+    cur_hf = _aggregate_high_freq_issues(cur["analyses"], dim_name_map)
+    prev_hf = _aggregate_high_freq_issues(prev["analyses"], dim_name_map) if has_prev else {}
+    lv_rank = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+
+    dec_rows: list[dict] = []
+    inc_rows: list[dict] = []
+    if has_prev:
+        for key in set(cur_hf.keys()) | set(prev_hf.keys()):
+            c_ent = cur_hf.get(key)
+            p_ent = prev_hf.get(key)
+            ref = c_ent or p_ent
+            assert ref is not None
+            p_cnt = p_ent["count"] if p_ent else 0
+            c_cnt = c_ent["count"] if c_ent else 0
+            delta = c_cnt - p_cnt
+            if delta < 0:
+                dec_rows.append({
+                    "level": ref["level"],
+                    "dimension": ref["dimension"],
+                    "category": ref["category"],
+                    "description": ref["description"],
+                    "prev_count": p_cnt,
+                    "cur_count": c_cnt,
+                    "delta": delta,
+                })
+            elif delta > 0:
+                inc_rows.append({
+                    "level": ref["level"],
+                    "dimension": ref["dimension"],
+                    "category": ref["category"],
+                    "description": ref["description"],
+                    "prev_count": p_cnt,
+                    "cur_count": c_cnt,
+                    "delta": delta,
+                })
+        dec_rows.sort(key=lambda r: (r["delta"], -r["prev_count"], lv_rank.get(r["level"], 9), r["dimension"], r["category"]))
+        inc_rows.sort(key=lambda r: (-r["delta"], -r["cur_count"], lv_rank.get(r["level"], 9), r["dimension"], r["category"]))
+        dec_rows = dec_rows[:10]
+        inc_rows = inc_rows[:10]
+
+    md.extend([
+        "",
+        "## 四、高频风险问题周度变化 TOP 10",
+        "",
+        "### 4.1 较上周减少较多的前 10 名问题明细",
+        "",
+    ])
+    if not has_prev:
+        md.append("> 上周暂无扫描数据，无法生成较上周减少 TOP 10。")
+    elif not dec_rows:
+        md.append("> 本周无较上周减少的高频问题。")
+    else:
+        md.extend([
+            "| 等级 | 维度 | 高频问题 | 说明 | 上周数量 | 本周数量 | 较上周增减 | 趋势 |",
+            "|:---:|---|---|---|---:|---:|---:|:---:|",
+        ])
+        for row in dec_rows:
+            md.append(
+                f"| {row['level']} | {_esc_md_cell(row['dimension'])} | {_esc_md_cell(row['category'])} "
+                f"| {_esc_md_cell(row['description'])} | {row['prev_count']} | {row['cur_count']} "
+                f"| {row['delta']} | 减少↓ |"
+            )
+
+    md.extend([
+        "",
+        "### 4.2 较上周增加较多的前 10 名问题明细",
+        "",
+    ])
+    if not has_prev:
+        md.append("> 上周暂无扫描数据，无法生成较上周增加 TOP 10。")
+    elif not inc_rows:
+        md.append("> 本周无较上周增加的高频问题。")
+    else:
+        md.extend([
+            "| 等级 | 维度 | 高频问题 | 说明 | 上周数量 | 本周数量 | 较上周增减 | 趋势 |",
+            "|:---:|---|---|---|---:|---:|---:|:---:|",
+        ])
+        for row in inc_rows:
+            md.append(
+                f"| {row['level']} | {_esc_md_cell(row['dimension'])} | {_esc_md_cell(row['category'])} "
+                f"| {_esc_md_cell(row['description'])} | {row['prev_count']} | {row['cur_count']} "
+                f"| {row['delta']} | 上升⬆ |"
+            )
+
+    # ---------- 五、应用明细对比（环比） ----------
+    md.extend([
+        "",
+        "## 五、应用质量明细对比（较上周变化）",
         "",
         "| 应用 | 项目 | 板块 | 项目经理 | 总评分 | 安全评分 | P0 | P1 | P2 | P3 | 本周最新批次 |",
         "|---|---|---|---|---:|---:|---:|---:|---:|---:|---|",
@@ -1894,10 +2208,12 @@ def _build_weekly_cross_batch_summary(
 
     md.extend([
         "",
-        "## 五、口径说明",
+        "## 六、口径说明",
         "",
         f"- **跨批次去重规则**：汇总本周（`{start_str} ~ {end_str}`）内所有成功扫描批次（共 {cur['batch_count']} 批），同一应用若本周多次扫描，取最新一次成功报告。",
         f"- **环比对比规则**：与上周（`{prev_start_str} ~ {prev_end_str}`，共 {prev['batch_count']} 批）同口径数据逐项对比，`↑数字` 表示较上周上升，`↓数字` 表示较上周下降，无箭头或「持平」表示无变化。",
+        "- **各等级问题解决情况口径**：仅统计本周已覆盖应用；各应用「初始问题数」取其历史上首次成功扫描所在自然周（不晚于本周，周内取最新成功报告）的各等级问题数，「剩余问题数」为本周问题数，「解决问题数 = 初始问题数 - 剩余问题数」（若问题净增则显示负数，保证合计行 `初始 - 解决 = 剩余` 自洽）。",
+        "- **高频风险问题周度变化口径**：按 `(等级, 质量维度, 高频问题类别)` 三元组统计本周与上周风险条目数，每条风险仅归入首个命中的高频类别，避免重复计数；减少 TOP 10 按减少数量降序排列，增加 TOP 10 按增加数量降序排列。",
     ])
 
     return {
@@ -3194,6 +3510,37 @@ def _start_scan_task(payload: dict, root: Path, settings_path: Path, projects_cs
             return {"bad_request": True, "error": "snapshot_at 必须是合法的 ISO-8601 时间，例如 2026-11-24T00:00:00+08:00"}
         cmd.extend(["--snapshot-at", snapshot_at])
 
+    target_run_id = str(payload.get("target_run_id") or "").strip()
+    target_date = str(payload.get("target_date") or "").strip()
+    if target_run_id:
+        if payload.get("dry_run"):
+            return {"bad_request": True, "error": "原地重跑已有批次不能与 --dry-run 同时使用"}
+        if not _is_safe_segment(target_run_id):
+            return {"bad_request": True, "error": "target_run_id 格式非法"}
+        if target_date:
+            try:
+                dt.date.fromisoformat(target_date)
+            except ValueError:
+                return {"bad_request": True, "error": "target_date 必须是合法的 YYYY-MM-DD 日期"}
+        elif output_dir is not None:
+            matched = next(
+                (str(r.get("date") or "") for r in _discover_runs(output_dir) if str(r.get("run_id") or "") == target_run_id),
+                "",
+            )
+            if not matched:
+                return {"bad_request": True, "error": f"未找到待重跑的批次：{target_run_id}"}
+            target_date = matched
+        else:
+            return {"bad_request": True, "error": "原地重跑已有批次必须提供 target_date"}
+        if output_dir is not None:
+            run_file = _resolve_run_file(output_dir, target_date, target_run_id)
+            if not run_file.is_file():
+                return {"bad_request": True, "error": f"未找到待重跑的批次记录：{target_date}/{target_run_id}"}
+            existing_data = _read_json(run_file)
+            if isinstance(existing_data, dict) and existing_data.get("status") == "running":
+                return {"conflict": True, "error": f"批次 {target_date}/{target_run_id} 正在运行中，无法重复触发"}
+        cmd.extend(["--date", target_date, "--update-run-id", target_run_id])
+
     task = {
         "task_id": task_id,
         "trigger": trigger,
@@ -3207,6 +3554,9 @@ def _start_scan_task(payload: dict, root: Path, settings_path: Path, projects_cs
         "_proc": None,
         "_cancelled": False,
     }
+    if target_run_id:
+        task["run_id"] = target_run_id
+        task["run_date"] = target_date
 
     def runner_thread():
         try:
@@ -5871,6 +6221,34 @@ class AuditHandler(BaseHTTPRequestHandler):
             forbidden = [str(pid) for pid in only if str(pid) not in allowed]
             if forbidden:
                 return self._send_json(403, {"error": f"无权扫描非本人负责的项目：{', '.join(forbidden[:5])}"})
+            req_rid = str(payload.get("target_run_id") or "").strip()
+            if req_rid:
+                req_date = str(payload.get("target_date") or "").strip()
+                if not _is_safe_segment(req_rid):
+                    return self._send_json(400, {"error": "target_run_id 格式非法"})
+                if not req_date:
+                    req_date = next(
+                        (str(r.get("date") or "") for r in _discover_runs(output_dir) if str(r.get("run_id") or "") == req_rid),
+                        "",
+                    )
+                if not req_date:
+                    return self._send_json(400, {"error": f"未找到待重跑的批次：{req_rid}"})
+                try:
+                    dt.date.fromisoformat(req_date)
+                except ValueError:
+                    return self._send_json(400, {"error": "target_date 必须是合法的 YYYY-MM-DD 日期"})
+                target_file = _resolve_run_file(output_dir, req_date, req_rid)
+                target_data = _read_json(target_file) if target_file.is_file() else None
+                if not isinstance(target_data, dict):
+                    return self._send_json(400, {"error": f"未找到待重跑的批次记录：{req_date}/{req_rid}"})
+                existing_pids = {
+                    str(rec.get("project_id") or "")
+                    for rec in (target_data.get("projects") or [])
+                    if isinstance(rec, dict) and rec.get("project_id")
+                }
+                not_in_batch = [str(pid) for pid in only if str(pid) not in existing_pids]
+                if not_in_batch:
+                    return self._send_json(403, {"error": f"无权向目标批次注入原本不存在的项目：{', '.join(not_in_batch[:5])}"})
 
         res = _start_scan_task(
             payload, ROOT, self.cfg["settings_path"], effective_csv,
@@ -5882,7 +6260,12 @@ class AuditHandler(BaseHTTPRequestHandler):
         if res.get("conflict"):
             return self._send_json(409, {"error": res["error"]})
         db.record_audit(cur_user, "start_scan", target=res.get("task_id", ""),
-                        detail={"only_count": len(payload.get("only") or []), "fast": payload.get("fast")},
+                        detail={
+                            "only_count": len(payload.get("only") or []),
+                            "fast": payload.get("fast"),
+                            "target_date": payload.get("target_date") or None,
+                            "target_run_id": payload.get("target_run_id") or None,
+                        },
                         client_ip=client_ip)
         return self._send_json(202, res)
 

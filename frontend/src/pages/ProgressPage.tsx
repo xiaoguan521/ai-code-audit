@@ -265,7 +265,12 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
     }
   };
 
-  const handleRetryFailed = async (pids: string[], reportMode: string) => {
+  const handleRetryFailed = async (
+    pids: string[],
+    reportMode: string,
+    targetDate?: string,
+    targetRunId?: string,
+  ) => {
     if (pids.length === 0) return;
     setActionBusy(true);
     setError(null);
@@ -274,6 +279,7 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
         only: pids,
         fast: reportMode === "fast",
         dry_run: false,
+        ...(targetDate && targetRunId ? { target_date: targetDate, target_run_id: targetRunId } : {}),
       });
       if (onScanStarted) onScanStarted(res.task_id);
       await refreshProgress();
@@ -527,7 +533,9 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
                 onClick={() =>
                   void handleRetryFailed(
                     allItems.filter((x) => x.state === "error").map((x) => x.project_id),
-                    run.report_mode
+                    run.report_mode,
+                    run.date,
+                    run.run_id,
                   )
                 }
               >
@@ -642,7 +650,9 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
                     onClick={() =>
                       void handleRetryFailed(
                         filtered.map((x) => x.project_id),
-                        run.report_mode
+                        run.report_mode,
+                        run.date,
+                        run.run_id,
                       )
                     }
                   >
@@ -922,7 +932,7 @@ export function ProgressPage({ currentUser, initialTaskId, onOpenReport, onScanS
                                   className="btn"
                                   style={{ padding: "3px 9px", fontSize: 12 }}
                                   disabled={actionBusy}
-                                  onClick={() => void handleRetryFailed([it.project_id], run.report_mode)}
+                                  onClick={() => void handleRetryFailed([it.project_id], run.report_mode, run.date, run.run_id)}
                                 >
                                   <RotateCcw size={12} /> 重跑
                                 </button>
