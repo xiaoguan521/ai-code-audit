@@ -27,7 +27,9 @@ CHINESE_RESULT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("通过", "符合", "达标", "正常"), "PASS"),
 )
 ITEM_ID_RE = re.compile(r"\b(\d+\.\d+)\b")
-# 严格八性检查项编号（维度 1~8，排除 IP 如 192.168.1.1 / 10.100.x.x 及三段版本号如 1.4.9）
+# 排除 IP（如 192.168.1.1 / 10.100.2.3）及三段版本号（如 1.4.9）的检查项编号匹配
+NON_IP_ITEM_ID_RE = re.compile(r"(?<!\.)(?<!\d)(\d{1,2}\.\d{1,2})(?!\.\d)(?!\d)")
+# 严格八性检查项编号（维度 1~8，用于整行回退兜底搜索）
 VALID_ITEM_ID_RE = re.compile(r"(?<!\.)(?<!\d)([1-8]\.\d{1,2})(?!\.\d)(?!\d)")
 ITEM_ID_HEAD_RE = re.compile(r"^([1-8]\.(?:10|[1-9]))(?:\s|$|[:：、\-—（(])")
 ITEM_LINE_RE = re.compile(r"^\s*(?:[-*+]|\#{2,6})\s*[*_`]*([1-8]\.\d{1,2})(?:\s|[:：、\-—（(]|$)(.+)")
@@ -350,7 +352,8 @@ def _parse_issues(text: str) -> list[dict]:
     for index, cells in enumerate(rows, 1):
         joined = " ".join(cells)
         if item_col is not None and item_col < len(cells):
-            item_ids = list(dict.fromkeys(VALID_ITEM_ID_RE.findall(cells[item_col])))
+            # 在明确的“检查项”列中排除 IP/三段版本号，同时保留如 9.9 供校验器拦截不存在的检查项
+            item_ids = list(dict.fromkeys(NON_IP_ITEM_ID_RE.findall(cells[item_col])))
         else:
             item_ids = []
         if not item_ids:
