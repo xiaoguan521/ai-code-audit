@@ -801,8 +801,8 @@ class OpsTriageStorageTests(unittest.TestCase):
         with _zipfile.ZipFile(_io.BytesIO(xlsx_raw)) as xz:
             sheet_xml = xz.read("xl/worksheets/sheet1.xml").decode("utf-8")
             for header in (
-                "序号", "检查批次号", "项目名称", "应用", "代码地址", "分支", "项目经理", "质量八性", "检查项",
-                "问题等级", "问题明细", "是否需整改", "整改计划完成时间",
+                "序号", "检查批次号", "项目ID", "项目名称", "应用", "代码地址", "分支", "项目经理", "质量八性", "检查项",
+                "问题等级", "问题标题", "证据", "影响", "是否需整改", "整改计划完成时间",
                 "是否整改完成", "整改实际完成时间", "备注",
             ):
                 self.assertIn(header, sheet_xml)
@@ -815,7 +815,7 @@ class OpsTriageStorageTests(unittest.TestCase):
         import xlsx_export
 
         xlsx_headers, xlsx_rows = xlsx_export.parse_xlsx_bytes(xlsx_raw)
-        self.assertEqual(len(xlsx_headers), 16)
+        self.assertEqual(len(xlsx_headers), 19)
         self.assertEqual(len(xlsx_rows), 1)
         # 构造一个修改后的 .xlsx（批量修改 cur6 的 P1 行，测试 Excel 日期序列号 46365 -> 2026-12-09）
         mod_xlsx = xlsx_export.build_xlsx_bytes(
@@ -823,6 +823,7 @@ class OpsTriageStorageTests(unittest.TestCase):
             [[
                 1,
                 "2026-12-01 / cur6",
+                p1_cur6["project_id"],
                 p1_cur6["project_name"],
                 p1_cur6["app_name"],
                 p1_cur6["git_url"],
@@ -831,7 +832,9 @@ class OpsTriageStorageTests(unittest.TestCase):
                 p1_cur6["dimension"],
                 f"{p1_cur6['item_id']} {p1_cur6['item_name']}".strip(),
                 "P1",
-                p1_cur6["detail"],
+                p1_cur6["title"],
+                p1_cur6.get("evidence_text", ""),
+                p1_cur6.get("impact", ""),
                 "是",
                 "46365",
                 "是",

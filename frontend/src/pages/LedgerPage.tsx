@@ -132,7 +132,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
     setLoading(true);
     setError(null);
     try {
-      const res = await api.ledger(filterParams);
+      const res = await api.ledger({ ...filterParams, page, page_size: pageSize });
       if (!batchInitializedRef.current) {
         batchInitializedRef.current = true;
         const firstBatch = res.filter_options?.batches?.[0] ?? "";
@@ -148,7 +148,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
     } finally {
       setLoading(false);
     }
-  }, [filterParams]);
+  }, [filterParams, page, pageSize]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -195,7 +195,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
     setError(null);
     try {
       await api.downloadLedgerExport(fmt, filterParams);
-      flashNotice(`已导出 ${data?.items.length ?? 0} 条台账记录 (${fmt.toUpperCase()})`);
+      flashNotice(`已导出 ${totalCount} 条台账记录 (${fmt.toUpperCase()})`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "导出台账失败");
     } finally {
@@ -311,14 +311,10 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
   const opts = data?.filter_options ?? { batches: [], projects: [], dimensions: [], items: [] };
   const today = data?.today || new Date().toISOString().slice(0, 10);
 
-  const totalPages = pageSize <= 0 ? 1 : Math.max(1, Math.ceil(items.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const pagedItems = useMemo(() => {
-    if (pageSize <= 0) return items;
-    const start = (safePage - 1) * pageSize;
-    return items.slice(start, start + pageSize);
-  }, [items, safePage, pageSize]);
-
+  const totalCount = data?.total ?? summary.total;
+  const totalPages = data?.total_pages ?? (pageSize <= 0 ? 1 : Math.max(1, Math.ceil(totalCount / pageSize)));
+  const safePage = Math.min(data?.page ?? page, totalPages);
+  const pagedItems = items;
   const pageOffset = pageSize <= 0 ? 0 : (safePage - 1) * pageSize;
 
   return (
@@ -412,7 +408,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
       <div className="card">
         <div className="card-title" style={{ flexWrap: "wrap" }}>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <ClipboardList size={15} /> 代码检查记录台账（共 {items.length} 条）
+            <ClipboardList size={15} /> 代码检查记录台账（共 {totalCount} 条）
           </span>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
             {isAdmin && selectedIds.size > 0 && (
@@ -439,23 +435,25 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                 <RefreshCw size={13} /> {syncing ? "同步中…" : "同步全部批次"}
               </button>
             )}
-            <button
-              type="button"
-              className="btn"
-              style={{ padding: "4px 10px", fontSize: 12 }}
-              disabled={opts.batches.length === 0}
-              onClick={openImportModal}
-              title="按选定批次上传修改后的 Excel (.xlsx) 或 CSV 批量更新整改状态与备注"
-            >
-              <Upload size={13} /> 按批次导入修改
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={opts.batches.length === 0}
+                onClick={openImportModal}
+                title="按选定批次上传修改后的 Excel (.xlsx) 或 CSV 批量更新整改状态与备注"
+              >
+                <Upload size={13} /> 按批次导入修改
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-primary"
               style={{ padding: "4px 10px", fontSize: 12 }}
-              disabled={exporting || items.length === 0}
+              disabled={exporting || totalCount === 0}
               onClick={() => void handleExport("xlsx")}
-              title="按当前筛选结果导出标准 16 列 Excel (.xlsx) 台账"
+              title="按当前筛选结果导出标准 Excel (.xlsx) 台账"
             >
               <FileSpreadsheet size={13} /> 导出 Excel (.xlsx)
             </button>
@@ -463,7 +461,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
               type="button"
               className="btn"
               style={{ padding: "4px 10px", fontSize: 12 }}
-              disabled={exporting || items.length === 0}
+              disabled={exporting || totalCount === 0}
               onClick={() => void handleExport("csv")}
             >
               <Download size={13} /> 导出 CSV
@@ -544,7 +542,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
           </datalist>
 
           <input
-            placeholder="模糊查询问题明细 / 应用 / 代码地址 / 分支 / 项目经理 / 备注…"
+            placeholder="模糊查询项目ID / 问题标题 / 证据 / 影响 / 应用 / 代码地址 / 项目经理…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             style={{ minWidth: 220, flex: "1 1 220px", maxWidth: 340 }}
@@ -616,6 +614,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                 )}
                 <th className="num" style={{ width: 48 }}>序号</th>
                 <th style={{ minWidth: 145 }}>检查批次号</th>
+                <th style={{ minWidth: 135 }}>项目ID</th>
                 <th style={{ minWidth: 155 }}>项目名称</th>
                 <th style={{ minWidth: 120 }}>应用</th>
                 <th style={{ minWidth: 200 }}>代码地址</th>
@@ -624,13 +623,15 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                 <th style={{ minWidth: 90 }}>质量八性</th>
                 <th style={{ minWidth: 130 }}>检查项</th>
                 <th style={{ width: 72 }}>问题等级</th>
-                <th style={{ minWidth: 260 }}>问题明细</th>
+                <th style={{ minWidth: 200 }}>问题标题</th>
+                <th style={{ minWidth: 240 }}>证据</th>
+                <th style={{ minWidth: 210 }}>影响</th>
                 <th style={{ width: 84 }}>是否需整改</th>
                 <th style={{ minWidth: 122 }}>整改计划完成时间</th>
                 <th style={{ width: 92 }}>是否整改完成</th>
                 <th style={{ minWidth: 118 }}>整改实际完成时间</th>
                 <th style={{ minWidth: 130 }}>备注</th>
-                <th className="sticky-action-col" style={{ width: isAdmin ? 154 : 122 }}>操作</th>
+                {isAdmin && <th className="sticky-action-col" style={{ width: 154 }}>操作</th>}
               </tr>
             </thead>
             <tbody>
@@ -665,6 +666,9 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                       <div style={{ fontSize: 12, fontWeight: 500 }}>{it.run_date}</div>
                       <div className="muted" style={{ fontSize: 11 }}>{it.run_id}</div>
                     </td>
+                    <td style={{ fontFamily: "var(--mono, monospace)", fontSize: 12, whiteSpace: "nowrap" }} title={it.project_id}>
+                      {it.project_id}
+                    </td>
                     <td>
                       <div
                         style={{ fontWeight: 600, cursor: onOpenReport ? "pointer" : undefined }}
@@ -673,7 +677,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                       >
                         {it.project_name}
                       </div>
-                      <div className="muted" style={{ fontSize: 11.5 }}>{it.department || it.project_id}</div>
+                      <div className="muted" style={{ fontSize: 11.5 }}>{it.department || "—"}</div>
                     </td>
                     <td style={{ fontWeight: 500 }}>
                       {it.app_name || <span className="muted">—</span>}
@@ -716,12 +720,25 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                         {it.level}
                       </span>
                     </td>
-                    <td style={{ whiteSpace: "normal", maxWidth: 340, fontSize: 12.5, lineHeight: 1.45 }} title={it.detail}>
-                      <div style={{ fontWeight: 500 }}>{it.title || it.detail}</div>
-                      {it.detail && it.detail !== it.title && (
-                        <div className="muted" style={{ fontSize: 11.5, marginTop: 2, wordBreak: "break-word" }}>
-                          {it.detail.length > 120 ? `${it.detail.slice(0, 120)}…` : it.detail}
+                    <td style={{ whiteSpace: "normal", maxWidth: 240, fontSize: 12.5, lineHeight: 1.45 }} title={it.title || it.detail}>
+                      <div style={{ fontWeight: 500, wordBreak: "break-word" }}>{it.title || it.detail || "—"}</div>
+                    </td>
+                    <td style={{ whiteSpace: "normal", maxWidth: 280, fontSize: 12, lineHeight: 1.45 }} title={it.evidence_text || ""}>
+                      {it.evidence_text ? (
+                        <div style={{ wordBreak: "break-word" }}>
+                          {it.evidence_text.length > 140 ? `${it.evidence_text.slice(0, 140)}…` : it.evidence_text}
                         </div>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </td>
+                    <td style={{ whiteSpace: "normal", maxWidth: 240, fontSize: 12, lineHeight: 1.45 }} title={it.impact || ""}>
+                      {it.impact ? (
+                        <div style={{ wordBreak: "break-word" }}>
+                          {it.impact.length > 120 ? `${it.impact.slice(0, 120)}…` : it.impact}
+                        </div>
+                      ) : (
+                        <span className="muted">—</span>
                       )}
                     </td>
                     <td>
@@ -760,29 +777,29 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                         <span className="muted">—</span>
                       )}
                     </td>
-                    <td className="sticky-action-col">
-                      <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "nowrap" }}>
-                        <button
-                          type="button"
-                          className="btn"
-                          style={{ padding: "3px 7px", fontSize: 12 }}
-                          onClick={() => openEditModal(it)}
-                        >
-                          <Edit3 size={11} /> 填报
-                        </button>
-                        {it.is_fixed !== "是" && it.need_fix === "是" && (
+                    {isAdmin && (
+                      <td className="sticky-action-col">
+                        <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "nowrap" }}>
                           <button
                             type="button"
                             className="btn"
-                            style={{ padding: "3px 7px", fontSize: 12, color: "var(--good)" }}
-                            disabled={saving}
-                            title="一键标记整改完成（自动填入今日日期）"
-                            onClick={() => void handleQuickMarkFixed(it)}
+                            style={{ padding: "3px 7px", fontSize: 12 }}
+                            onClick={() => openEditModal(it)}
                           >
-                            <CheckCircle2 size={12} />
+                            <Edit3 size={11} /> 填报
                           </button>
-                        )}
-                        {isAdmin && (
+                          {it.is_fixed !== "是" && it.need_fix === "是" && (
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "3px 7px", fontSize: 12, color: "var(--good)" }}
+                              disabled={saving}
+                              title="一键标记整改完成（自动填入今日日期）"
+                              onClick={() => void handleQuickMarkFixed(it)}
+                            >
+                              <CheckCircle2 size={12} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn"
@@ -793,15 +810,15 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                           >
                             <Trash2 size={12} />
                           </button>
-                        )}
-                      </div>
-                    </td>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 );
               })}
               {pagedItems.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 18 : 17} className="muted" style={{ textAlign: "center", padding: 28 }}>
+                  <td colSpan={isAdmin ? 21 : 19} className="muted" style={{ textAlign: "center", padding: 28 }}>
                     {loading ? "正在加载台账记录…" : "暂无符合条件的台账记录"}
                   </td>
                 </tr>
@@ -811,10 +828,10 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
         </div>
 
         {/* 分页条 */}
-        {items.length > 0 && (
+        {totalCount > 0 && (
           <div className="pagination-bar">
             <span className="muted" style={{ fontSize: 12 }}>
-              显示第 {pageOffset + 1}–{Math.min(items.length, pageOffset + pagedItems.length)} 条，共 {items.length} 条
+              显示第 {pageOffset + 1}–{Math.min(totalCount, pageOffset + pagedItems.length)} 条，共 {totalCount} 条
             </span>
             <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
               <select
@@ -858,7 +875,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
       </div>
 
       {/* 整改填报弹窗 */}
-      {editTarget &&
+      {isAdmin && editTarget &&
         createPortal(
           <div
             className="modal-backdrop"
@@ -899,15 +916,23 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                 <div>
                   <b>{editTarget.level}</b> · {editTarget.dimension} · {editTarget.item_id} {editTarget.item_name}
                 </div>
-                {(editTarget.app_name || editTarget.git_url || editTarget.branch) && (
-                  <div className="muted" style={{ fontSize: 11.5, marginTop: 3, wordBreak: "break-all" }}>
-                    应用：{editTarget.app_name || "—"} · 分支：{editTarget.branch || "—"}
-                    {editTarget.git_url ? ` · 地址：${editTarget.git_url}` : ""}
+                <div className="muted" style={{ fontSize: 11.5, marginTop: 3, wordBreak: "break-all" }}>
+                  项目ID：{editTarget.project_id} · 应用：{editTarget.app_name || "—"} · 分支：{editTarget.branch || "—"}
+                  {editTarget.git_url ? ` · 地址：${editTarget.git_url}` : ""}
+                </div>
+                <div style={{ marginTop: 6, wordBreak: "break-word" }}>
+                  <b>问题标题：</b>{editTarget.title || editTarget.detail || "—"}
+                </div>
+                {editTarget.evidence_text && (
+                  <div className="muted" style={{ marginTop: 3, wordBreak: "break-word" }}>
+                    <b>证据：</b>{editTarget.evidence_text}
                   </div>
                 )}
-                <div className="muted" style={{ marginTop: 4 }}>
-                  {editTarget.detail}
-                </div>
+                {editTarget.impact && (
+                  <div className="muted" style={{ marginTop: 3, wordBreak: "break-word" }}>
+                    <b>影响：</b>{editTarget.impact}
+                  </div>
+                )}
               </div>
 
               <form onSubmit={(e) => void handleSaveEdit(e)} style={{ display: "grid", gap: 12 }}>
@@ -986,7 +1011,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
         )}
 
       {/* 按批次导入批量修改弹窗 */}
-      {importOpen &&
+      {isAdmin && importOpen &&
         createPortal(
           <div
             className="modal-backdrop"

@@ -12,6 +12,7 @@ import hmac
 import io
 import json
 import os
+import queue
 import re
 import secrets
 import sqlite3
@@ -408,6 +409,9 @@ class PlatformDB:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
         self._lock = threading.RLock()
+        self._pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=16)
+        self._cache_lock = threading.Lock()
+        self._filter_options_cache: dict[tuple | None, tuple[float, dict]] = {}
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
         try:
@@ -415,23 +419,91 @@ class PlatformDB:
         except OSError:
             pass
 
-    @contextlib.contextmanager
-    def _connect(self):
+    def _new_conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA cache_size=-64000")
+        conn.execute("PRAGMA temp_store=MEMORY")
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA mmap_size=268435456")
+        except sqlite3.OperationalError:
+            pass
+        return conn
+
+    def _borrow_conn(self) -> sqlite3.Connection:
+        try:
+            return self._pool.get_nowait()
+        except queue.Empty:
+            return self._new_conn()
+
+    def _return_conn(self, conn: sqlite3.Connection, *, discard: bool = False) -> None:
+        if discard:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        try:
+            self._pool.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        while True:
+            try:
+                c = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    def _invalidate_ledger_cache(self) -> None:
+        with self._cache_lock:
+            self._filter_options_cache.clear()
+
+    @contextlib.contextmanager
+    def _connect(self):
+        conn = self._borrow_conn()
+        broken = False
+        try:
             yield conn
             conn.commit()
         except Exception:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except Exception:
+                broken = True
             raise
         finally:
-            conn.close()
+            self._return_conn(conn, discard=broken)
+
+    @contextlib.contextmanager
+    def _read_conn(self):
+        """只读查询连接：从有界连接池借出，不持有 Python 全局写锁，充分发挥 SQLite WAL 并发读能力。"""
+        conn = self._borrow_conn()
+        broken = False
+        try:
+            yield conn
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                broken = True
+            raise
+        finally:
+            self._return_conn(conn, discard=broken)
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS users (
@@ -634,13 +706,15 @@ class PlatformDB:
                         "UPDATE projects SET project_name = ?, app_name = ?, app_code = ? WHERE project_id = ?",
                         (new_pname, new_app, p_code, lr["project_id"]),
                     )
-            # 兼容已有数据库：为 audit_ledger 表补齐应用名、代码地址、分支、人工修改时限与删除标记字段
+            # 兼容已有数据库：为 audit_ledger 表补齐应用名、代码地址、分支、证据/影响拆分列、人工修改时限与删除标记字段
             ledger_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_ledger)").fetchall()}
             added_manual_col = "planned_due_manual" not in ledger_cols
             for col_name, col_def in (
                 ("app_name", "TEXT NOT NULL DEFAULT ''"),
                 ("git_url", "TEXT NOT NULL DEFAULT ''"),
                 ("branch", "TEXT NOT NULL DEFAULT ''"),
+                ("evidence_text", "TEXT NOT NULL DEFAULT ''"),
+                ("impact", "TEXT NOT NULL DEFAULT ''"),
                 ("planned_due_manual", "INTEGER NOT NULL DEFAULT 0"),
                 ("occurrence_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("occurrence_dates", "TEXT NOT NULL DEFAULT ''"),
@@ -648,6 +722,21 @@ class PlatformDB:
             ):
                 if col_name not in ledger_cols:
                     conn.execute(f"ALTER TABLE audit_ledger ADD COLUMN {col_name} {col_def}")
+            # 兼容已有数据库：为 audit_ledger_synced_batches 补齐批次变更标记 run_marker
+            sb_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audit_ledger_synced_batches)").fetchall()}
+            if "run_marker" not in sb_cols:
+                conn.execute("ALTER TABLE audit_ledger_synced_batches ADD COLUMN run_marker TEXT NOT NULL DEFAULT ''")
+            # 补齐台账高频查询复合索引（部分索引跳过软删除行）
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_ledger_active_batch_level
+                    ON audit_ledger(batch_key, level, project_name, item_id) WHERE deleted_at IS NULL;
+                CREATE INDEX IF NOT EXISTS idx_ledger_active_project_batch
+                    ON audit_ledger(project_id, batch_key, level) WHERE deleted_at IS NULL;
+                CREATE INDEX IF NOT EXISTS idx_ledger_active_overdue
+                    ON audit_ledger(need_fix, is_fixed, planned_due_date) WHERE deleted_at IS NULL;
+                """
+            )
             if added_manual_col:
                 # 首次升级：对尚未人工修改过的历史台账行按各自批次日期重新纠正计划完成时间
                 rows_to_fix = conn.execute(
@@ -2004,6 +2093,8 @@ class PlatformDB:
         occ_dates = (row["occurrence_dates"] or "") if "occurrence_dates" in keys else ""
         if not occ_dates and row["run_date"]:
             occ_dates = str(row["run_date"])
+        evidence_text = (row["evidence_text"] or "") if "evidence_text" in keys else ""
+        impact = (row["impact"] or "") if "impact" in keys else ""
         return {
             "id": int(row["id"]),
             "batch_key": row["batch_key"],
@@ -2022,6 +2113,8 @@ class PlatformDB:
             "level": row["level"] or "P3",
             "issue_id": row["issue_id"] or "",
             "title": row["title"] or "",
+            "evidence_text": evidence_text,
+            "impact": impact,
             "detail": row["detail"] or "",
             "fingerprint": row["fingerprint"],
             "occurrence_count": occ_count,
@@ -2037,12 +2130,17 @@ class PlatformDB:
         }
 
     def synced_ledger_batches(self) -> set[tuple[str, str]]:
-        with self._lock, self._connect() as conn:
+        with self._read_conn() as conn:
             rows1 = conn.execute("SELECT DISTINCT run_date, run_id FROM audit_ledger_synced_batches").fetchall()
             rows2 = conn.execute("SELECT DISTINCT run_date, run_id FROM audit_ledger").fetchall()
             out = {(str(r["run_date"]), str(r["run_id"])) for r in rows1}
             out.update((str(r["run_date"]), str(r["run_id"])) for r in rows2)
             return out
+
+    def synced_ledger_batch_markers(self) -> dict[tuple[str, str], str]:
+        with self._read_conn() as conn:
+            rows = conn.execute("SELECT run_date, run_id, run_marker FROM audit_ledger_synced_batches").fetchall()
+            return {(str(r["run_date"]), str(r["run_id"])): str(r["run_marker"] or "") for r in rows}
 
     @staticmethod
     def _ledger_week_monday(date_str: str) -> dt.date:
@@ -2091,11 +2189,13 @@ class PlatformDB:
         entries: list[dict],
         *,
         mark_synced: bool = True,
+        run_marker: str = "",
+        prune_stale: bool = False,
     ) -> dict:
         """将单个扫描批次的问题按批次忠实同步入台账，自动继承历史同指纹人工填报，并跳过已删记录。"""
         now = _now_iso()
         batch_key = f"{run_date} / {run_id}"
-        inserted, inherited, updated, skipped_deleted = 0, 0, 0, 0
+        inserted, inherited, updated, skipped_deleted, pruned = 0, 0, 0, 0, 0
 
         # 同批次内同一 (project_id, fingerprint) 若因模型判定波动出现多条（含不同等级），先按更高风险等级去重，避免撞上 UNIQUE(run_date, run_id, project_id, fingerprint)
         dedup_entries: dict[tuple[str, str], dict] = {}
@@ -2115,9 +2215,11 @@ class PlatformDB:
                     dedup_entries[key] = item
 
         with self._lock, self._connect() as conn:
+            valid_keys: set[tuple[str, str]] = set()
             for item in dedup_entries.values():
                 pid = str(item.get("project_id") or "").strip()
                 fp = str(item.get("fingerprint") or "").strip()
+                valid_keys.add((pid, fp))
                 existing = conn.execute(
                     """
                     SELECT id, planned_due_manual, updated_by, deleted_at
@@ -2138,6 +2240,8 @@ class PlatformDB:
                 level = str(item.get("level") or "P3").upper()[:8]
                 issue_id = str(item.get("issue_id") or "")[:32]
                 title = str(item.get("title") or "")[:300]
+                evidence_text = str(item.get("evidence_text") or "")[:1500]
+                impact = str(item.get("impact") or "")[:1000]
                 detail = str(item.get("detail") or title)[:2000]
                 default_due = calc_planned_due_date(run_date, level)
 
@@ -2156,15 +2260,20 @@ class PlatformDB:
                             branch = CASE WHEN ? != '' THEN ? ELSE branch END,
                             department = ?, owner = ?,
                             dimension = CASE WHEN ? != '' THEN ? ELSE dimension END,
+                            item_id = CASE WHEN ? != '' THEN ? ELSE item_id END,
                             item_name = CASE WHEN ? != '' THEN ? ELSE item_name END,
                             level = ?,
-                            detail = CASE WHEN detail = '' THEN ? ELSE detail END,
+                            title = CASE WHEN ? != '' THEN ? ELSE title END,
+                            evidence_text = CASE WHEN ? != '' THEN ? ELSE evidence_text END,
+                            impact = CASE WHEN ? != '' THEN ? ELSE impact END,
+                            detail = CASE WHEN ? != '' THEN ? ELSE detail END,
                             planned_due_date = CASE WHEN ? = 0 THEN ? ELSE planned_due_date END
                         WHERE id = ?
                         """,
                         (
                             pname, app_name, app_name, git_url, git_url, branch, branch,
-                            dept, owner, dim, dim, item_name, item_name, level, detail,
+                            dept, owner, dim, dim, item_id, item_id, item_name, item_name,
+                            level, title, title, evidence_text, evidence_text, impact, impact, detail, detail,
                             1 if is_manual_due else 0, default_due,
                             int(existing["id"]),
                         ),
@@ -2225,16 +2334,16 @@ class PlatformDB:
                     INSERT INTO audit_ledger (
                         batch_key, run_date, run_id, project_id, project_name, app_name, git_url, branch,
                         department, owner,
-                        dimension, item_id, item_name, level, issue_id, title, detail, fingerprint,
+                        dimension, item_id, item_name, level, issue_id, title, evidence_text, impact, detail, fingerprint,
                         occurrence_count, occurrence_dates, deleted_at,
                         need_fix, planned_due_date, planned_due_manual, is_fixed, actual_fix_date, remark,
                         updated_by, updated_at, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, '', ?, ?)
                     """,
                     (
                         batch_key, run_date, run_id, pid, pname, app_name, git_url, branch,
                         dept, owner,
-                        dim, item_id, item_name, level, issue_id, title, detail, fp,
+                        dim, item_id, item_name, level, issue_id, title, evidence_text, impact, detail, fp,
                         run_date,
                         need_fix, planned_due, planned_manual, is_fixed, actual_fix, remark,
                         now, now,
@@ -2242,15 +2351,43 @@ class PlatformDB:
                 )
                 inserted += 1
 
+            if prune_stale:
+                # 强制重同步时清理该批次中已失效且未被人工修改过的历史脏记录（如旧解析 Bug 产生的 IP/错位/空明细记录）
+                existing_batch_rows = conn.execute(
+                    """
+                    SELECT id, project_id, fingerprint, updated_by, deleted_at
+                    FROM audit_ledger
+                    WHERE run_date = ? AND run_id = ? AND deleted_at IS NULL
+                    """,
+                    (run_date, run_id),
+                ).fetchall()
+                stale_ids = [
+                    int(r["id"])
+                    for r in existing_batch_rows
+                    if (str(r["project_id"]), str(r["fingerprint"])) not in valid_keys
+                    and not str(r["updated_by"] or "").strip()
+                ]
+                if stale_ids:
+                    ph = ",".join("?" for _ in stale_ids)
+                    conn.execute(f"DELETE FROM audit_ledger WHERE id IN ({ph})", stale_ids)
+                    pruned = len(stale_ids)
+
             if mark_synced:
                 conn.execute(
-                    "INSERT OR REPLACE INTO audit_ledger_synced_batches (run_date, run_id, synced_at) VALUES (?, ?, ?)",
-                    (run_date, run_id, now),
+                    "INSERT OR REPLACE INTO audit_ledger_synced_batches (run_date, run_id, synced_at, run_marker) VALUES (?, ?, ?, ?)",
+                    (run_date, run_id, now, str(run_marker or "")),
                 )
+            if inserted or pruned:
+                try:
+                    conn.execute("PRAGMA optimize")
+                except sqlite3.OperationalError:
+                    pass
+        self._invalidate_ledger_cache()
         return {
             "inserted": inserted,
             "inherited": inherited,
             "updated": updated,
+            "pruned": pruned,
             "skipped_cadence": 0,
             "skipped_deleted": skipped_deleted,
         }
@@ -2275,10 +2412,11 @@ class PlatformDB:
                 f"UPDATE audit_ledger SET deleted_at = ?, updated_by = ?, updated_at = ? WHERE id IN ({t_ph})",
                 [now, str(deleted_by or "")[:80], now, *target_ids],
             )
-            return {"deleted": len(target_ids), "ids": target_ids}
+        self._invalidate_ledger_cache()
+        return {"deleted": len(target_ids), "ids": target_ids}
 
-    def list_ledger_entries(
-        self,
+    @staticmethod
+    def _build_ledger_where(
         *,
         allowed_pids: set[str] | None = None,
         batch: str = "",
@@ -2294,18 +2432,24 @@ class PlatformDB:
         need_fix: str = "",
         actual_from: str = "",
         actual_to: str = "",
-    ) -> list[dict]:
+    ) -> tuple[str, list[object]] | None:
         clauses: list[str] = ["deleted_at IS NULL"]
         params: list[object] = []
         if allowed_pids is not None:
             if not allowed_pids:
-                return []
+                return None
             placeholders = ",".join("?" for _ in allowed_pids)
             clauses.append(f"project_id IN ({placeholders})")
             params.extend(sorted(allowed_pids))
         if batch:
-            clauses.append("(batch_key = ? OR run_id = ? OR (run_date || '/' || run_id) = ?)")
-            params.extend([batch, batch, batch])
+            b_clean = batch.strip()
+            # 优先命中 batch_key 索引，同时兼容 run_id 或 run_date/run_id
+            if " / " in b_clean:
+                clauses.append("batch_key = ?")
+                params.append(b_clean)
+            else:
+                clauses.append("(batch_key = ? OR run_id = ? OR (run_date || '/' || run_id) = ?)")
+                params.extend([b_clean, b_clean, b_clean])
         lv = (level or "").strip().upper()
         if lv in ("P2_P3", "P2/P3", "P2-P3"):
             clauses.append("level IN ('P2', 'P3')")
@@ -2325,8 +2469,11 @@ class PlatformDB:
             params.extend([item.strip(), like_it, like_it])
         if q:
             like_q = f"%{q.strip()}%"
-            clauses.append("(detail LIKE ? OR title LIKE ? OR remark LIKE ? OR owner LIKE ? OR app_name LIKE ? OR git_url LIKE ? OR branch LIKE ?)")
-            params.extend([like_q, like_q, like_q, like_q, like_q, like_q, like_q])
+            clauses.append(
+                "(project_id LIKE ? OR title LIKE ? OR evidence_text LIKE ? OR impact LIKE ? "
+                "OR detail LIKE ? OR remark LIKE ? OR owner LIKE ? OR app_name LIKE ? OR git_url LIKE ? OR branch LIKE ?)"
+            )
+            params.extend([like_q] * 10)
         if planned_from:
             clauses.append("planned_due_date != '' AND planned_due_date >= ?")
             params.append(planned_from.strip()[:10])
@@ -2349,19 +2496,140 @@ class PlatformDB:
         if actual_to:
             clauses.append("actual_fix_date != '' AND actual_fix_date <= ?")
             params.append(actual_to.strip()[:10])
+        return (f"WHERE {' AND '.join(clauses)}" if clauses else ""), params
 
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    def list_ledger_entries(
+        self,
+        *,
+        allowed_pids: set[str] | None = None,
+        batch: str = "",
+        level: str = "",
+        project: str = "",
+        dimension: str = "",
+        item: str = "",
+        q: str = "",
+        planned_from: str = "",
+        planned_to: str = "",
+        overdue: bool = False,
+        is_fixed: str = "",
+        need_fix: str = "",
+        actual_from: str = "",
+        actual_to: str = "",
+    ) -> list[dict]:
+        built = self._build_ledger_where(
+            allowed_pids=allowed_pids, batch=batch, level=level, project=project,
+            dimension=dimension, item=item, q=q, planned_from=planned_from,
+            planned_to=planned_to, overdue=overdue, is_fixed=is_fixed,
+            need_fix=need_fix, actual_from=actual_from, actual_to=actual_to,
+        )
+        if built is None:
+            return []
+        where_sql, params = built
         sql = (
             f"SELECT * FROM audit_ledger {where_sql} "
             "ORDER BY run_date DESC, run_id DESC, "
             "CASE level WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END ASC, "
             "project_name ASC, item_id ASC, id ASC"
         )
-        with self._lock, self._connect() as conn:
+        with self._read_conn() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [self._row_to_ledger(r) for r in rows]
 
+    def query_ledger_page(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        today_str: str | None = None,
+        allowed_pids: set[str] | None = None,
+        batch: str = "",
+        level: str = "",
+        project: str = "",
+        dimension: str = "",
+        item: str = "",
+        q: str = "",
+        planned_from: str = "",
+        planned_to: str = "",
+        overdue: bool = False,
+        is_fixed: str = "",
+        need_fix: str = "",
+        actual_from: str = "",
+        actual_to: str = "",
+    ) -> dict:
+        """服务端分页查询台账 + 单条 SQL 聚合顶部统计卡片，大幅降低大表查询与传输耗时。"""
+        today = today_str or dt.date.today().isoformat()
+        empty_summary = {"total": 0, "p0": 0, "p1": 0, "p2_p3": 0, "fixed": 0, "unfixed": 0, "overdue": 0}
+        built = self._build_ledger_where(
+            allowed_pids=allowed_pids, batch=batch, level=level, project=project,
+            dimension=dimension, item=item, q=q, planned_from=planned_from,
+            planned_to=planned_to, overdue=overdue, is_fixed=is_fixed,
+            need_fix=need_fix, actual_from=actual_from, actual_to=actual_to,
+        )
+        if built is None:
+            return {"items": [], "summary": empty_summary, "page": 1, "page_size": page_size, "total": 0, "total_pages": 1}
+        where_sql, params = built
+        agg_sql = (
+            "SELECT "
+            "COUNT(*) AS total, "
+            "COALESCE(SUM(CASE WHEN level = 'P0' THEN 1 ELSE 0 END), 0) AS p0, "
+            "COALESCE(SUM(CASE WHEN level = 'P1' THEN 1 ELSE 0 END), 0) AS p1, "
+            "COALESCE(SUM(CASE WHEN level IN ('P2', 'P3') THEN 1 ELSE 0 END), 0) AS p2_p3, "
+            "COALESCE(SUM(CASE WHEN is_fixed = '是' THEN 1 ELSE 0 END), 0) AS fixed, "
+            "COALESCE(SUM(CASE WHEN need_fix = '是' AND is_fixed != '是' THEN 1 ELSE 0 END), 0) AS unfixed, "
+            "COALESCE(SUM(CASE WHEN need_fix = '是' AND is_fixed != '是' AND planned_due_date != '' AND planned_due_date < ? THEN 1 ELSE 0 END), 0) AS overdue "
+            f"FROM audit_ledger {where_sql}"
+        )
+        order_sql = (
+            "ORDER BY run_date DESC, run_id DESC, "
+            "CASE level WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 WHEN 'P2' THEN 2 ELSE 3 END ASC, "
+            "project_name ASC, item_id ASC, id ASC"
+        )
+        with self._read_conn() as conn:
+            agg = conn.execute(agg_sql, [today, *params]).fetchone()
+            total = int(agg["total"] or 0) if agg else 0
+            summary = {
+                "total": total,
+                "p0": int(agg["p0"] or 0) if agg else 0,
+                "p1": int(agg["p1"] or 0) if agg else 0,
+                "p2_p3": int(agg["p2_p3"] or 0) if agg else 0,
+                "fixed": int(agg["fixed"] or 0) if agg else 0,
+                "unfixed": int(agg["unfixed"] or 0) if agg else 0,
+                "overdue": int(agg["overdue"] or 0) if agg else 0,
+            }
+            if page_size <= 0:
+                rows = conn.execute(f"SELECT * FROM audit_ledger {where_sql} {order_sql}", params).fetchall()
+                return {
+                    "items": [self._row_to_ledger(r) for r in rows],
+                    "summary": summary,
+                    "page": 1,
+                    "page_size": total,
+                    "total": total,
+                    "total_pages": 1,
+                }
+            eff_size = max(1, min(500, int(page_size)))
+            total_pages = max(1, (total + eff_size - 1) // eff_size)
+            eff_page = max(1, min(int(page), total_pages))
+            offset = (eff_page - 1) * eff_size
+            rows = conn.execute(
+                f"SELECT * FROM audit_ledger {where_sql} {order_sql} LIMIT ? OFFSET ?",
+                [*params, eff_size, offset],
+            ).fetchall()
+            return {
+                "items": [self._row_to_ledger(r) for r in rows],
+                "summary": summary,
+                "page": eff_page,
+                "page_size": eff_size,
+                "total": total,
+                "total_pages": total_pages,
+            }
+
     def ledger_filter_options(self, allowed_pids: set[str] | None = None) -> dict:
+        cache_key = None if allowed_pids is None else tuple(sorted(allowed_pids))
+        now_ts = time.monotonic()
+        with self._cache_lock:
+            cached = self._filter_options_cache.get(cache_key)
+        if cached is not None and (now_ts - cached[0]) < 30.0:
+            return cached[1]
         clauses = ["deleted_at IS NULL"]
         params: list[object] = []
         if allowed_pids is not None:
@@ -2371,7 +2639,7 @@ class PlatformDB:
             clauses.append(f"project_id IN ({placeholders})")
             params.extend(sorted(allowed_pids))
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self._lock, self._connect() as conn:
+        with self._read_conn() as conn:
             batches = [
                 r["batch_key"]
                 for r in conn.execute(
@@ -2402,7 +2670,12 @@ class PlatformDB:
                 ).fetchall()
                 if r["item_id"]
             ]
-        return {"batches": batches, "projects": projects, "dimensions": dims, "items": items}
+        res = {"batches": batches, "projects": projects, "dimensions": dims, "items": items}
+        with self._cache_lock:
+            if len(self._filter_options_cache) >= 128:
+                self._filter_options_cache.clear()
+            self._filter_options_cache[cache_key] = (now_ts, res)
+        return res
 
     def get_ledger_entry(self, entry_id: int) -> dict | None:
         with self._lock, self._connect() as conn:
@@ -2487,9 +2760,11 @@ class PlatformDB:
         c_id = col_idx("记录ID", "台账ID", "id")
         c_batch = col_idx("检查批次号", "批次号", "批次")
         c_proj = col_idx("项目名称", "项目")
+        c_pid = col_idx("项目ID", "项目id", "project_id")
         c_app = col_idx("应用", "应用名")
         c_item = col_idx("检查项")
         c_level = col_idx("问题等级", "等级")
+        c_title = col_idx("问题标题", "标题")
         c_detail = col_idx("问题明细", "明细")
         c_need_fix = col_idx("是否需整改")
         c_planned = col_idx("整改计划完成时间", "计划完成时间")
@@ -2499,8 +2774,8 @@ class PlatformDB:
 
         if not any(x is not None for x in (c_need_fix, c_planned, c_is_fixed, c_actual, c_remark)):
             raise ValueError("导入文件未包含任何可修改列（是否需整改 / 整改计划完成时间 / 是否整改完成 / 整改实际完成时间 / 备注）")
-        if c_id is None and (c_proj is None and c_app is None):
-            raise ValueError("导入文件缺少「项目名称」或「应用」列，无法定位台账记录")
+        if c_id is None and (c_pid is None and c_proj is None and c_app is None):
+            raise ValueError("导入文件缺少「项目ID」「项目名称」或「应用」列，无法定位台账记录")
 
         batch_filter = str(target_batch or "").strip()
         existing_rows = self.list_ledger_entries(batch=batch_filter) if batch_filter else self.list_ledger_entries()
@@ -2578,10 +2853,10 @@ class PlatformDB:
                         matched = by_id.get(int(raw_id))
 
                 if matched is None:
-                    p_cands = [_norm_txt(cell(row, c_proj)), _norm_txt(cell(row, c_app))]
+                    p_cands = [_norm_txt(cell(row, c_pid)), _norm_txt(cell(row, c_proj)), _norm_txt(cell(row, c_app))]
                     p_cands = [x for x in p_cands if x]
                     icode = _extract_item_code(cell(row, c_item))
-                    det_n = _norm_txt(cell(row, c_detail))
+                    det_n = _norm_txt(cell(row, c_detail) or cell(row, c_title))
                     lv = cell(row, c_level).upper()
                     for pk in p_cands:
                         hits = by_exact.get((eff_batch, pk, icode, det_n))

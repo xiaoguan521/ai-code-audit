@@ -417,7 +417,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
-  ledger: (params?: Record<string, string | boolean | undefined>) => {
+  ledger: (params?: Record<string, string | number | boolean | undefined>) => {
     const sp = new URLSearchParams();
     if (params) {
       for (const [k, v] of Object.entries(params)) {

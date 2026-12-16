@@ -2770,29 +2770,48 @@ def _parse_markdown_report(md_path: Path, checklist: dict, weights: dict | None 
         if cached is not None:
             return dict(cached)
 
-    text = resolved.read_text(encoding="utf-8", errors="replace")
+    raw_text = resolved.read_text(encoding="utf-8", errors="replace")
+    text = report_validate.unwrap_outer_markdown_fence(raw_text)
     items, _ = report_validate._parse_items(text)
     issues = report_validate._parse_issues(text)
     overview, _ = report_validate._parse_overview(text)
 
-    # 补充问题清单中的详细列（影响、修复建议、工作量、证据原文）
-    # 按与 report_validate._parse_issues 相同的规则过滤有效行，避免占位行导致下标错位
-    issue_lines = report_validate._find_section(text, "风险问题清单")
-    _, raw_issue_rows = report_validate._table_rows(issue_lines)
-    issue_rows = [row for row in raw_issue_rows if report_validate.ITEM_ID_RE.search(" ".join(row))]
+    # 若风险问题清单为空但逐项检查表存在 WARN/FAIL，按与汇总报告一致的规则兜底提取问题
+    if not issues and items:
+        fb_idx = 0
+        for item in items:
+            if item.get("result") in ("WARN", "FAIL"):
+                lv = str(item.get("risk") or "").upper()
+                if lv not in ("P0", "P1", "P2", "P3"):
+                    lv = "P1" if item.get("result") == "FAIL" else "P2"
+                fb_idx += 1
+                concl = str(item.get("conclusion") or "").strip()
+                ev_refs = item.get("evidence") or []
+                ev_txt = "；".join(str(r) for r in ev_refs) if isinstance(ev_refs, list) else str(ev_refs or "")
+                issues.append({
+                    "issue_id": f"Q{fb_idx:03d}",
+                    "item_id": str(item.get("id") or ""),
+                    "level": lv,
+                    "title": concl[:120],
+                    "evidence": ev_refs if isinstance(ev_refs, list) else [],
+                    "evidence_text": ev_txt or concl,
+                    "impact": "",
+                    "suggestion": "",
+                    "effort": "M",
+                })
+
     rich_issues: list[dict] = []
     for idx, parsed in enumerate(issues):
-        row = issue_rows[idx] if idx < len(issue_rows) else []
         rich_issues.append({
             "issue_id": parsed.get("issue_id", f"Q{idx + 1:03d}"),
             "item_id": parsed.get("item_id", ""),
             "level": parsed.get("level", "P3"),
             "title": parsed.get("title", ""),
             "evidence": parsed.get("evidence", []),
-            "evidence_text": row[4] if len(row) > 4 else "",
-            "impact": row[5] if len(row) > 5 else "",
-            "suggestion": row[6] if len(row) > 6 else "",
-            "effort": row[7] if len(row) > 7 else "",
+            "evidence_text": parsed.get("evidence_text", ""),
+            "impact": parsed.get("impact", ""),
+            "suggestion": parsed.get("suggestion", ""),
+            "effort": parsed.get("effort", ""),
         })
 
     # 计算 8 维度得分（优先使用 scoring.score_result，回退到表格解析的 overview 并做 0–10 规范化）
@@ -4133,6 +4152,7 @@ def _build_filtered_batch_report(
 LEDGER_HEADERS: list[str] = [
     "序号",
     "检查批次号",
+    "项目ID",
     "项目名称",
     "应用",
     "代码地址",
@@ -4141,14 +4161,50 @@ LEDGER_HEADERS: list[str] = [
     "质量八性",
     "检查项",
     "问题等级",
-    "问题明细",
+    "问题标题",
+    "证据",
+    "影响",
     "是否需整改",
     "整改计划完成时间",
     "是否整改完成",
     "整改实际完成时间",
     "备注",
 ]
-LEDGER_COL_WIDTHS: list[float] = [8, 25, 24, 18, 38, 13, 12, 13, 22, 10, 52, 12, 16, 13, 16, 28]
+LEDGER_COL_WIDTHS: list[float] = [8, 25, 22, 24, 18, 38, 13, 12, 13, 22, 10, 32, 42, 34, 12, 16, 13, 16, 28]
+
+_LEDGER_SYNC_LOCK = threading.Lock()
+_LEDGER_DISK_SIG_CACHE: dict[tuple[str, str], tuple[tuple[str, str, int], ...]] = {}
+
+
+def _ledger_disk_signature(output_dir: Path) -> tuple[tuple[str, str, int], ...]:
+    """轻量级磁盘签名（仅 stat _run.json 的 mtime_ns），用于跳过无变化的重复台账同步。"""
+    results_dir = output_dir / "results"
+    if not results_dir.is_dir():
+        return ()
+    sig: list[tuple[str, str, int]] = []
+    try:
+        for ddir in sorted(results_dir.iterdir()):
+            if not ddir.is_dir():
+                continue
+            dname = ddir.name
+            legacy = ddir / "_run.json"
+            if legacy.is_file():
+                try:
+                    sig.append((dname, "default", legacy.stat().st_mtime_ns))
+                except OSError:
+                    pass
+            for rdir in sorted(ddir.iterdir()):
+                if not rdir.is_dir():
+                    continue
+                rf = rdir / "_run.json"
+                if rf.is_file():
+                    try:
+                        sig.append((dname, rdir.name, rf.stat().st_mtime_ns))
+                    except OSError:
+                        pass
+    except OSError:
+        return ()
+    return tuple(sig)
 
 
 def _sync_runs_to_ledger(
@@ -4160,9 +4216,17 @@ def _sync_runs_to_ledger(
     force: bool = False,
 ) -> dict:
     """将磁盘扫描批次报告中的风险问题按时间顺序同步至 audit_ledger 表（自动继承跨批次同指纹填报）。"""
+    sig_key = (str(output_dir.resolve()), str(db.db_path.resolve()))
+    cur_sig = _ledger_disk_signature(output_dir)
+    if not force:
+        with _LEDGER_SYNC_LOCK:
+            if _LEDGER_DISK_SIG_CACHE.get(sig_key) == cur_sig and cur_sig:
+                return {"synced_batches": 0, "inserted": 0, "inherited": 0, "updated": 0, "pruned": 0, "skipped_cadence": 0, "skipped_deleted": 0}
+
     runs = _discover_runs(output_dir)
     if not runs:
-        return {"synced_batches": 0, "inserted": 0, "inherited": 0, "updated": 0}
+        return {"synced_batches": 0, "inserted": 0, "inherited": 0, "updated": 0, "pruned": 0}
+    synced_markers = {} if force else db.synced_ledger_batch_markers()
     already_synced = set() if force else db.synced_ledger_batches()
     catalog = {p["project_id"]: p for p in _load_catalog(projects_csv, db=db)}
     dim_map, item_map = _checklist_lookups(checklist)
@@ -4171,8 +4235,10 @@ def _sync_runs_to_ledger(
     total_inserted = 0
     total_inherited = 0
     total_updated = 0
+    total_pruned = 0
     total_skipped_cadence = 0
     total_skipped_deleted = 0
+    has_running = False
 
     # 按时间从早到晚遍历，确保早期批次的人工填报可被后续批次同指纹问题正确继承
     for r in reversed(runs):
@@ -4180,10 +4246,16 @@ def _sync_runs_to_ledger(
         if not date_str or not run_id:
             continue
         is_running = r.get("status") == "running"
-        if not force and not is_running and (date_str, run_id) in already_synced:
-            continue
+        if is_running:
+            has_running = True
         run_data = _read_json(_resolve_run_file(output_dir, date_str, run_id))
         if not isinstance(run_data, dict):
+            continue
+        ok_cnt = sum(1 for rec in (run_data.get("projects") or []) if rec.get("status") == "ok")
+        run_marker = f"{run_data.get('status') or ''}|{run_data.get('finished_at') or ''}|{run_data.get('retried_at') or ''}|{ok_cnt}"
+        prev_marker = synced_markers.get((date_str, run_id))
+        marker_changed = (prev_marker is not None and prev_marker != "" and prev_marker != run_marker)
+        if not force and not is_running and not marker_changed and (date_str, run_id) in already_synced:
             continue
         rep_dir = _resolve_report_dir(output_dir, date_str, run_id)
         entries: list[dict] = []
@@ -4205,6 +4277,7 @@ def _sync_runs_to_ledger(
             owner = str(meta.get("owner") or rec.get("owner") or "")
             proj_weights, weights_key = _project_weights(meta, checklist)
             parsed_rep = _parse_markdown_report(md_file, checklist, proj_weights, weights_key)
+            seen_fp_counts: dict[str, int] = {}
             for iss in parsed_rep.get("issues") or []:
                 item_id = str(iss.get("item_id") or "").strip()
                 dim_id = item_id.split(".")[0] if "." in item_id else ""
@@ -4215,14 +4288,17 @@ def _sync_runs_to_ledger(
                 impact = str(iss.get("impact") or "").strip()
                 suggestion = str(iss.get("suggestion") or "").strip()
                 detail_parts = [title] if title else []
-                if evidence_txt:
+                if evidence_txt and evidence_txt != title:
                     detail_parts.append(f"证据：{evidence_txt}")
                 if impact:
                     detail_parts.append(f"影响：{impact}")
                 if suggestion:
                     detail_parts.append(f"建议：{suggestion}")
                 detail_str = "；".join(detail_parts) or title
-                fp = platform_db.compute_issue_fingerprint(item_id, title, evidence_txt)
+                base_fp = platform_db.compute_issue_fingerprint(item_id, title, evidence_txt or impact)
+                occ = seen_fp_counts.get(base_fp, 0) + 1
+                seen_fp_counts[base_fp] = occ
+                fp = base_fp if occ == 1 else f"{base_fp}#{occ}"
                 entries.append({
                     "project_id": pid,
                     "project_name": pname,
@@ -4237,22 +4313,36 @@ def _sync_runs_to_ledger(
                     "level": str(iss.get("level") or "P3").upper(),
                     "issue_id": str(iss.get("issue_id") or ""),
                     "title": title,
+                    "evidence_text": evidence_txt,
+                    "impact": impact,
                     "detail": detail_str,
                     "fingerprint": fp,
                 })
-        if entries:
-            res = db.sync_ledger_entries(date_str, run_id, entries, mark_synced=not is_running)
+        if entries or force or marker_changed:
+            res = db.sync_ledger_entries(
+                date_str,
+                run_id,
+                entries,
+                mark_synced=not is_running,
+                run_marker=run_marker,
+                prune_stale=bool(force or marker_changed),
+            )
             total_batches += 1
             total_inserted += res["inserted"]
             total_inherited += res["inherited"]
             total_updated += res["updated"]
+            total_pruned += res.get("pruned", 0)
             total_skipped_cadence += res.get("skipped_cadence", 0)
             total_skipped_deleted += res.get("skipped_deleted", 0)
+    if not has_running:
+        with _LEDGER_SYNC_LOCK:
+            _LEDGER_DISK_SIG_CACHE[sig_key] = cur_sig
     return {
         "synced_batches": total_batches,
         "inserted": total_inserted,
         "inherited": total_inherited,
         "updated": total_updated,
+        "pruned": total_pruned,
         "skipped_cadence": total_skipped_cadence,
         "skipped_deleted": total_skipped_deleted,
     }
@@ -4307,9 +4397,15 @@ def _ledger_rows_for_export(items: list[dict]) -> list[list[object]]:
     out: list[list[object]] = []
     for idx, it in enumerate(items, 1):
         item_label = f"{it.get('item_id', '')} {it.get('item_name', '')}".strip()
+        title_val = it.get("title", "") or ""
+        ev_val = it.get("evidence_text", "") or ""
+        imp_val = it.get("impact", "") or ""
+        if not title_val and not ev_val and not imp_val and it.get("detail"):
+            title_val = str(it.get("detail") or "")
         out.append([
             idx,
             it.get("batch_key", ""),
+            it.get("project_id", ""),
             it.get("project_name", ""),
             it.get("app_name", ""),
             it.get("git_url", ""),
@@ -4318,7 +4414,9 @@ def _ledger_rows_for_export(items: list[dict]) -> list[list[object]]:
             it.get("dimension", ""),
             item_label,
             it.get("level", ""),
-            it.get("detail", ""),
+            title_val,
+            ev_val,
+            imp_val,
             it.get("need_fix", "是"),
             it.get("planned_due_date", ""),
             it.get("is_fixed", "否"),
@@ -5013,26 +5111,32 @@ class AuditHandler(BaseHTTPRequestHandler):
         if path == "/api/ledger":
             qs = urllib.parse.parse_qs(parsed.query)
             _sync_runs_to_ledger(output_dir, checklist, effective_csv, db, force=False)
-            items = _enrich_ledger_repo_fields(
-                db.list_ledger_entries(**_ledger_filter_kwargs(qs, allowed_pids)), effective_csv, db
-            )
             today_str = dt.date.today().isoformat()
-            summary = {
-                "total": len(items),
-                "p0": sum(1 for x in items if x["level"] == "P0"),
-                "p1": sum(1 for x in items if x["level"] == "P1"),
-                "p2_p3": sum(1 for x in items if x["level"] in ("P2", "P3")),
-                "fixed": sum(1 for x in items if x["is_fixed"] == "是"),
-                "unfixed": sum(1 for x in items if x["need_fix"] == "是" and x["is_fixed"] != "是"),
-                "overdue": sum(
-                    1 for x in items
-                    if x["need_fix"] == "是" and x["is_fixed"] != "是"
-                    and x["planned_due_date"] and x["planned_due_date"] < today_str
-                ),
-            }
+            raw_page = (qs.get("page", [""])[0] or "").strip()
+            raw_ps = (qs.get("page_size", [""])[0] or "").strip()
+            try:
+                page_num = max(1, int(raw_page)) if raw_page else 1
+            except ValueError:
+                page_num = 1
+            try:
+                # 若未显式传 page_size（兼容旧调用方），默认返回 200 条；前端分页请求会显式传 20/50/100/200
+                page_size = int(raw_ps) if raw_ps else 200
+            except ValueError:
+                page_size = 200
+            paged = db.query_ledger_page(
+                page=page_num,
+                page_size=page_size,
+                today_str=today_str,
+                **_ledger_filter_kwargs(qs, allowed_pids),
+            )
+            items = _enrich_ledger_repo_fields(paged["items"], effective_csv, db)
             return self._send_json(200, {
                 "items": items,
-                "summary": summary,
+                "summary": paged["summary"],
+                "page": paged["page"],
+                "page_size": paged["page_size"],
+                "total": paged["total"],
+                "total_pages": paged["total_pages"],
                 "filter_options": db.ledger_filter_options(allowed_pids=allowed_pids),
                 "today": today_str,
             })
@@ -5611,6 +5715,8 @@ class AuditHandler(BaseHTTPRequestHandler):
             return self._send_json(200, sync_res)
 
         if path == "/api/ledger/import":
+            if not self._require_role(cur_user, ("superadmin", "admin")):
+                return
             payload = self._read_json_body(max_bytes=12_582_912)
             if payload is None:
                 return self._send_json(400, {"error": "无效的导入请求或文件超过 10MB 限制"})
@@ -5729,6 +5835,8 @@ class AuditHandler(BaseHTTPRequestHandler):
                 )
                 return self._send_json(200, {"ok": True, **res})
             if len(segs) == 2 and segs[1] == "update":
+                if not self._require_role(cur_user, ("superadmin", "admin")):
+                    return
                 try:
                     entry_id = int(segs[0])
                 except ValueError:

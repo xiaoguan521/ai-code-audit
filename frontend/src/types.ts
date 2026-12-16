@@ -529,6 +529,8 @@ export interface LedgerEntry {
   level: string;
   issue_id: string;
   title: string;
+  evidence_text?: string;
+  impact?: string;
   detail: string;
   fingerprint: string;
   occurrence_count: number;
@@ -554,6 +556,10 @@ export interface LedgerResponse {
     unfixed: number;
     overdue: number;
   };
+  page?: number;
+  page_size?: number;
+  total?: number;
+  total_pages?: number;
   filter_options: {
     batches: string[];
     projects: Array<{ project_id: string; project_name: string }>;

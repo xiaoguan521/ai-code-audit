@@ -27,6 +27,8 @@ CHINESE_RESULT_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("通过", "符合", "达标", "正常"), "PASS"),
 )
 ITEM_ID_RE = re.compile(r"\b(\d+\.\d+)\b")
+# 严格八性检查项编号（维度 1~8，排除 IP 如 192.168.1.1 / 10.100.x.x 及三段版本号如 1.4.9）
+VALID_ITEM_ID_RE = re.compile(r"(?<!\.)(?<!\d)([1-8]\.\d{1,2})(?!\.\d)(?!\d)")
 ITEM_ID_HEAD_RE = re.compile(r"^([1-8]\.(?:10|[1-9]))(?:\s|$|[:：、\-—（(])")
 ITEM_LINE_RE = re.compile(r"^\s*(?:[-*+]|\#{2,6})\s*[*_`]*([1-8]\.\d{1,2})(?:\s|[:：、\-—（(]|$)(.+)")
 REF_RE = re.compile(r"([\w./-]+):(\d+)(?:-(\d+))?")
@@ -312,42 +314,84 @@ def _parse_items(text: str) -> tuple[list[dict], list[str]]:
 
 
 def _parse_issues(text: str) -> list[dict]:
-    """解析“风险问题清单”小节；无问题时写“无”，返回空列表。"""
+    """解析“风险问题清单”小节；按表头列名提取全部字段，避免硬编码列号和拆行错位。"""
     lines = _find_section_any(text, ISSUE_SECTION_KEYWORDS)
     if not lines:
         return []
     header, rows = _table_rows(lines)
     columns = {_strip_md(name): index for index, name in enumerate(header or [])}
-    item_col = next((i for name, i in columns.items() if "检查项" in name or "维度" in name), None)
-    level_col = next((i for name, i in columns.items() if any(k in name for k in ("等级", "级别", "风险"))), None)
-    evidence_col = next((i for name, i in columns.items() if "证据" in name), None)
+
+    item_col = next((i for name, i in columns.items() if "检查项" in name), None)
+    if item_col is None:
+        item_col = next((i for name, i in columns.items() if "维度" in name), None)
+    level_col = next(
+        (i for name, i in columns.items() if any(k in name for k in ("等级", "级别", "严重")) or name == "风险"),
+        None,
+    )
+    if level_col is None:
+        level_col = next((i for name, i in columns.items() if "风险" in name and "描述" not in name and "问题" not in name), None)
+    impact_col = next((i for name, i in columns.items() if any(k in name for k in ("影响", "危害", "后果"))), None)
+    suggestion_col = next((i for name, i in columns.items() if any(k in name for k in ("建议", "修复", "整改", "方案"))), None)
+    effort_col = next((i for name, i in columns.items() if any(k in name for k in ("工作量", "工时", "成本"))), None)
+    evidence_col = next((i for name, i in columns.items() if any(k in name for k in ("证据", "代码位置", "位置"))), None)
     title_col = next((i for name, i in columns.items() if "标题" in name), None)
+    if title_col is None:
+        used_cols = {c for c in (item_col, level_col, impact_col, suggestion_col, effort_col, evidence_col) if c is not None}
+        title_col = next(
+            (i for name, i in columns.items() if i not in used_cols and any(k in name for k in ("问题描述", "问题摘要", "风险描述", "问题", "现象", "描述", "摘要", "说明"))),
+            None,
+        )
+    # 兜底：若仍无证据列，且存在除已知列外的自由描述列，识别为证据/描述列
+    if evidence_col is None:
+        used_cols = {c for c in (0, item_col, level_col, title_col, impact_col, suggestion_col, effort_col) if c is not None}
+        evidence_col = next((i for _name, i in columns.items() if i not in used_cols), None)
+
     issues: list[dict] = []
     for index, cells in enumerate(rows, 1):
         joined = " ".join(cells)
         if item_col is not None and item_col < len(cells):
-            item_ids = list(dict.fromkeys(ITEM_ID_RE.findall(cells[item_col])))
+            item_ids = list(dict.fromkeys(VALID_ITEM_ID_RE.findall(cells[item_col])))
         else:
             item_ids = []
         if not item_ids:
-            m = ITEM_ID_RE.search(joined)
+            m = VALID_ITEM_ID_RE.search(joined)
             if not m:
                 continue
             item_ids = [m.group(1)]
+
+        def _cell(col_idx: int | None) -> str:
+            if col_idx is None or col_idx >= len(cells):
+                return ""
+            val = _strip_md(cells[col_idx])
+            return "" if val in ("—", "-", "无", "N/A", "n/a") else val
+
         level_src = cells[level_col] if level_col is not None and level_col < len(cells) else joined
         parsed_level = _parse_level(level_src) or _parse_level(joined) or "P3"
-        evidence_cell = cells[evidence_col] if evidence_col is not None and evidence_col < len(cells) else joined
-        title = cells[title_col] if title_col is not None and title_col < len(cells) else ""
+        evidence_raw = cells[evidence_col] if evidence_col is not None and evidence_col < len(cells) else ""
+        evidence_text = _cell(evidence_col)
+        title = _cell(title_col)
+        impact = _cell(impact_col)
+        suggestion = _cell(suggestion_col)
+        effort = _cell(effort_col) or "M"
+
+        # 若报告表头将问题与证据合并在同一列（如 6 列表格无独立标题列），从证据首句兜底提取标题，避免标题为空
+        if not title and evidence_text:
+            first_seg = re.split(r"[；;。\n]", evidence_text, maxsplit=1)[0].strip()
+            title = first_seg[:120]
+
         raw_id = _strip_md(cells[0]) if cells else ""
         issue_id = raw_id if re.fullmatch(r"[A-Za-z]-?\d+|[A-Za-z]\d+", raw_id) else f"Q{index:03d}"
-        refs = _extract_refs(evidence_cell)
+        refs = _extract_refs(evidence_raw or joined)
         for item_id in item_ids:
             issues.append({
                 "item_id": item_id,
                 "level": parsed_level,
                 "title": title,
                 "evidence": refs,
-                "impact": "", "suggestion": "", "effort": "M",
+                "evidence_text": evidence_text,
+                "impact": impact,
+                "suggestion": suggestion,
+                "effort": effort,
                 "issue_id": issue_id,
             })
     return issues
