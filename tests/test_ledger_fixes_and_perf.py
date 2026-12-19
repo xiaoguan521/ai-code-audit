@@ -47,7 +47,7 @@ class LedgerFixesAndPerfTests(unittest.TestCase):
         self.assertIn("按领域拆分 store", third["suggestion"])
 
     def test_fenced_report_and_items_fallback_and_1to1_correspondence(self) -> None:
-        """回归缺陷3 & 需求1/3/4：外层围栏解包、逐项表兜底、原地重跑自动再同步、导出含 project_id 与三列、与报告导出 1:1 对应。"""
+        """回归缺陷3 & 需求1/3/4：外层围栏解包、逐项表兜底、原地重跑自动再同步、导出含台账ID与三列、与报告导出 1:1 对应。"""
         checklist = scoring.load_checklist()
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "output"
@@ -130,23 +130,38 @@ class LedgerFixesAndPerfTests(unittest.TestCase):
             self.assertEqual(paged["summary"]["p1"], 2)
             self.assertEqual(paged["summary"]["p2_p3"], 1)
 
-            # 验证导出表头含「项目ID」及「问题标题 / 证据 / 影响」三列，且可回传导入更新
+            # 验证导出表头含「台账ID」及「问题标题 / 证据 / 影响」三列，且每条记录台账ID唯一、可回传导入更新
             all_items = db.list_ledger_entries(batch=f"{date_str} / {run_id}")
             export_rows = web_server._ledger_rows_for_export(all_items)
-            self.assertIn("项目ID", web_server.LEDGER_HEADERS)
+            self.assertIn("台账ID", web_server.LEDGER_HEADERS)
+            self.assertNotIn("项目ID", web_server.LEDGER_HEADERS)
             self.assertIn("问题标题", web_server.LEDGER_HEADERS)
             self.assertIn("证据", web_server.LEDGER_HEADERS)
             self.assertIn("影响", web_server.LEDGER_HEADERS)
             self.assertNotIn("问题明细", web_server.LEDGER_HEADERS)
 
-            pid_idx = web_server.LEDGER_HEADERS.index("项目ID")
+            lid_idx = web_server.LEDGER_HEADERS.index("台账ID")
             title_idx = web_server.LEDGER_HEADERS.index("问题标题")
             ev_idx = web_server.LEDGER_HEADERS.index("证据")
             imp_idx = web_server.LEDGER_HEADERS.index("影响")
             remark_idx = web_server.LEDGER_HEADERS.index("备注")
-            xj_row = next(r for r in export_rows if r[pid_idx] == "app-xj" and r[title_idx] == "SQL 字符串拼接")
+            exported_ids = [r[lid_idx] for r in export_rows]
+            self.assertEqual(len(exported_ids), len(set(exported_ids)))
+            xj_item = next(it for it in all_items if it["project_id"] == "app-xj" and it["title"] == "SQL 字符串拼接")
+            xj_row = next(r for r in export_rows if r[lid_idx] == xj_item["id"])
+            self.assertEqual(xj_row[title_idx], "SQL 字符串拼接")
             self.assertEqual(xj_row[ev_idx], "src/Login.java:42")
             self.assertEqual(xj_row[imp_idx], "任意数据泄露")
+
+            # 验证支持按台账ID查询（含仅存在于 id、不在文本中的数字）
+            with db._lock, db._connect() as conn:
+                conn.execute("UPDATE audit_ledger SET id = 8848 WHERE id = ?", (xj_item["id"],))
+            xj_item["id"] = 8848
+            all_items = db.list_ledger_entries(batch=f"{date_str} / {run_id}")
+            export_rows = web_server._ledger_rows_for_export(all_items)
+            xj_row = next(r for r in export_rows if r[lid_idx] == 8848)
+            found_by_id = db.query_ledger_page(page=1, page_size=10, batch=f"{date_str} / {run_id}", q="8848")
+            self.assertEqual([it["id"] for it in found_by_id["items"]], [8848])
 
             # 导出成 xlsx 并修改备注后回传导入，验证新表头完美兼容
             xj_row[remark_idx] = "已排期修复"
@@ -156,6 +171,39 @@ class LedgerFixesAndPerfTests(unittest.TestCase):
                 hdrs, parsed_rows, target_batch=f"{date_str} / {run_id}", updated_by="admin"
             )
             self.assertEqual(imp_res["updated"], 1)
+
+            # 验证 Excel 浮点格式台账ID（如 "1.0"）可正常匹配；不存在/非法显式台账ID应跳过报错而非模糊误匹配
+            float_row = list(xj_row)
+            float_row[lid_idx] = f"{xj_item['id']}.0"
+            float_row[remark_idx] = "浮点ID更新"
+            bad_id_row = list(xj_row)
+            bad_id_row[lid_idx] = "999999"
+            bad_id_row[remark_idx] = "不应误匹配"
+            invalid_id_row = list(xj_row)
+            invalid_id_row[lid_idx] = "ABC"
+            invalid_id_row[remark_idx] = "非法ID"
+            imp_edge = db.bulk_import_ledger_batch(
+                web_server.LEDGER_HEADERS,
+                [[str(v) for v in float_row], [str(v) for v in bad_id_row], [str(v) for v in invalid_id_row]],
+                target_batch=f"{date_str} / {run_id}",
+                updated_by="admin",
+            )
+            self.assertEqual(imp_edge["updated"], 1)
+            self.assertEqual(imp_edge["skipped"], 2)
+            self.assertEqual(len(imp_edge["errors"]), 2)
+            self.assertEqual(db.get_ledger_entry(xj_item["id"])["remark"], "浮点ID更新")
+
+            # 回归：导入文件仅含「项目id」/「project_id」列（无台账ID列）时，不得误绑定为台账ID报错跳过
+            for pid_header in ("项目id", "project_id"):
+                legacy_res = db.bulk_import_ledger_batch(
+                    [pid_header, "检查项", "问题标题", "备注"],
+                    [["app-xj", "6.1", "SQL 字符串拼接", f"兼容_{pid_header}"]],
+                    target_batch=f"{date_str} / {run_id}",
+                    updated_by="admin",
+                )
+                self.assertEqual(legacy_res["updated"], 1)
+                self.assertEqual(legacy_res["skipped"], 0)
+                self.assertEqual(db.get_ledger_entry(xj_item["id"])["remark"], f"兼容_{pid_header}")
             db.close()
 
     def test_bounded_connection_pool_under_many_short_threads(self) -> None:

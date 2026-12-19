@@ -506,7 +506,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
 
           <input
             list="ledger-project-list"
-            placeholder="项目名称 / 应用 / ID"
+            placeholder="项目名称 / 应用 / 项目ID"
             value={project}
             onChange={(e) => setProject(e.target.value)}
             style={{ width: 175 }}
@@ -542,7 +542,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
           </datalist>
 
           <input
-            placeholder="模糊查询项目ID / 问题标题 / 证据 / 影响 / 应用 / 代码地址 / 项目经理…"
+            placeholder="模糊查询台账ID / 问题标题 / 证据 / 影响 / 应用 / 代码地址 / 项目经理…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             style={{ minWidth: 220, flex: "1 1 220px", maxWidth: 340 }}
@@ -614,7 +614,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                 )}
                 <th className="num" style={{ width: 48 }}>序号</th>
                 <th style={{ minWidth: 145 }}>检查批次号</th>
-                <th style={{ minWidth: 135 }}>项目ID</th>
+                <th style={{ minWidth: 78, textAlign: "center" }}>台账ID</th>
                 <th style={{ minWidth: 155 }}>项目名称</th>
                 <th style={{ minWidth: 120 }}>应用</th>
                 <th style={{ minWidth: 200 }}>代码地址</th>
@@ -666,8 +666,8 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                       <div style={{ fontSize: 12, fontWeight: 500 }}>{it.run_date}</div>
                       <div className="muted" style={{ fontSize: 11 }}>{it.run_id}</div>
                     </td>
-                    <td style={{ fontFamily: "var(--mono, monospace)", fontSize: 12, whiteSpace: "nowrap" }} title={it.project_id}>
-                      {it.project_id}
+                    <td style={{ fontFamily: "var(--mono, monospace)", fontVariantNumeric: "tabular-nums", fontSize: 12, whiteSpace: "nowrap", textAlign: "center" }} title={`台账ID：${it.id}`}>
+                      {it.id}
                     </td>
                     <td>
                       <div
@@ -917,7 +917,7 @@ export function LedgerPage({ currentUser, onOpenReport }: Props) {
                   <b>{editTarget.level}</b> · {editTarget.dimension} · {editTarget.item_id} {editTarget.item_name}
                 </div>
                 <div className="muted" style={{ fontSize: 11.5, marginTop: 3, wordBreak: "break-all" }}>
-                  项目ID：{editTarget.project_id} · 应用：{editTarget.app_name || "—"} · 分支：{editTarget.branch || "—"}
+                  台账ID：{editTarget.id} · 应用：{editTarget.app_name || "—"} · 分支：{editTarget.branch || "—"}
                   {editTarget.git_url ? ` · 地址：${editTarget.git_url}` : ""}
                 </div>
                 <div style={{ marginTop: 6, wordBreak: "break-word" }}>

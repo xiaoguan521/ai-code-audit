@@ -801,7 +801,7 @@ class OpsTriageStorageTests(unittest.TestCase):
         with _zipfile.ZipFile(_io.BytesIO(xlsx_raw)) as xz:
             sheet_xml = xz.read("xl/worksheets/sheet1.xml").decode("utf-8")
             for header in (
-                "序号", "检查批次号", "项目ID", "项目名称", "应用", "代码地址", "分支", "项目经理", "质量八性", "检查项",
+                "序号", "检查批次号", "台账ID", "项目名称", "应用", "代码地址", "分支", "项目经理", "质量八性", "检查项",
                 "问题等级", "问题标题", "证据", "影响", "是否需整改", "整改计划完成时间",
                 "是否整改完成", "整改实际完成时间", "备注",
             ):
@@ -823,7 +823,7 @@ class OpsTriageStorageTests(unittest.TestCase):
             [[
                 1,
                 "2026-12-01 / cur6",
-                p1_cur6["project_id"],
+                p1_cur6["id"],
                 p1_cur6["project_name"],
                 p1_cur6["app_name"],
                 p1_cur6["git_url"],

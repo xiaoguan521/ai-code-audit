@@ -4152,7 +4152,7 @@ def _build_filtered_batch_report(
 LEDGER_HEADERS: list[str] = [
     "序号",
     "检查批次号",
-    "项目ID",
+    "台账ID",
     "项目名称",
     "应用",
     "代码地址",
@@ -4170,7 +4170,7 @@ LEDGER_HEADERS: list[str] = [
     "整改实际完成时间",
     "备注",
 ]
-LEDGER_COL_WIDTHS: list[float] = [8, 25, 22, 24, 18, 38, 13, 12, 13, 22, 10, 32, 42, 34, 12, 16, 13, 16, 28]
+LEDGER_COL_WIDTHS: list[float] = [8, 25, 12, 24, 18, 38, 13, 12, 13, 22, 10, 32, 42, 34, 12, 16, 13, 16, 28]
 
 _LEDGER_SYNC_LOCK = threading.Lock()
 _LEDGER_DISK_SIG_CACHE: dict[tuple[str, str], tuple[tuple[str, str, int], ...]] = {}
@@ -4405,7 +4405,7 @@ def _ledger_rows_for_export(items: list[dict]) -> list[list[object]]:
         out.append([
             idx,
             it.get("batch_key", ""),
-            it.get("project_id", ""),
+            it.get("id", ""),
             it.get("project_name", ""),
             it.get("app_name", ""),
             it.get("git_url", ""),

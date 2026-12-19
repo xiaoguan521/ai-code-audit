@@ -96,7 +96,7 @@ def build_xlsx_bytes(
     sheet_rows.append(f'<row r="1" ht="24" customHeight="1">{"".join(h_cells)}</row>')
 
     # Data rows
-    center_headers = {"序号", "分支", "问题等级", "是否需整改", "整改计划完成时间", "是否整改完成", "整改实际完成时间"}
+    center_headers = {"序号", "台账ID", "分支", "问题等级", "是否需整改", "整改计划完成时间", "是否整改完成", "整改实际完成时间"}
     center_cols = {idx for idx, h in enumerate(headers, 1) if str(h).strip() in center_headers}
     for r_idx, row in enumerate(rows, 2):
         cells_xml = []

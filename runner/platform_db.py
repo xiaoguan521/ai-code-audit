@@ -2470,10 +2470,10 @@ class PlatformDB:
         if q:
             like_q = f"%{q.strip()}%"
             clauses.append(
-                "(project_id LIKE ? OR title LIKE ? OR evidence_text LIKE ? OR impact LIKE ? "
+                "(CAST(id AS TEXT) LIKE ? OR project_id LIKE ? OR title LIKE ? OR evidence_text LIKE ? OR impact LIKE ? "
                 "OR detail LIKE ? OR remark LIKE ? OR owner LIKE ? OR app_name LIKE ? OR git_url LIKE ? OR branch LIKE ?)"
             )
-            params.extend([like_q] * 10)
+            params.extend([like_q] * 11)
         if planned_from:
             clauses.append("planned_due_date != '' AND planned_due_date >= ?")
             params.append(planned_from.strip()[:10])
@@ -2757,7 +2757,13 @@ class PlatformDB:
                         return i
             return None
 
-        c_id = col_idx("记录ID", "台账ID", "id")
+        c_id = col_idx("记录ID", "台账ID")
+        if c_id is None:
+            # 仅对英文 id / ledger_id 做大小写不敏感精确匹配，避免子串误命中 项目id / project_id / item_id / issue_id / run_id
+            for i, h in enumerate(norm_h):
+                if h.lower() in ("id", "ledger_id"):
+                    c_id = i
+                    break
         c_batch = col_idx("检查批次号", "批次号", "批次")
         c_proj = col_idx("项目名称", "项目")
         c_pid = col_idx("项目ID", "项目id", "project_id")
@@ -2775,7 +2781,7 @@ class PlatformDB:
         if not any(x is not None for x in (c_need_fix, c_planned, c_is_fixed, c_actual, c_remark)):
             raise ValueError("导入文件未包含任何可修改列（是否需整改 / 整改计划完成时间 / 是否整改完成 / 整改实际完成时间 / 备注）")
         if c_id is None and (c_pid is None and c_proj is None and c_app is None):
-            raise ValueError("导入文件缺少「项目ID」「项目名称」或「应用」列，无法定位台账记录")
+            raise ValueError("导入文件缺少「台账ID」「项目ID」「项目名称」或「应用」列，无法定位台账记录")
 
         batch_filter = str(target_batch or "").strip()
         existing_rows = self.list_ledger_entries(batch=batch_filter) if batch_filter else self.list_ledger_entries()
@@ -2847,12 +2853,26 @@ class PlatformDB:
                 eff_batch = _norm_batch(batch_filter or row_batch)
 
                 matched: dict | None = None
+                explicit_id_provided = False
                 if c_id is not None:
                     raw_id = cell(row, c_id)
-                    if raw_id.isdigit():
-                        matched = by_id.get(int(raw_id))
+                    if raw_id:
+                        explicit_id_provided = True
+                        if re.fullmatch(r"\d+(?:\.0+)?", raw_id):
+                            parsed_id = int(raw_id.split(".", 1)[0])
+                            matched = by_id.get(parsed_id)
+                            if matched is None:
+                                skipped_cnt += 1
+                                if len(errors) < 30:
+                                    errors.append({"row": row_num, "reason": f"未在目标批次中找到台账ID：{parsed_id}"})
+                                continue
+                        else:
+                            skipped_cnt += 1
+                            if len(errors) < 30:
+                                errors.append({"row": row_num, "reason": f"台账ID格式无效：{raw_id!r}"})
+                            continue
 
-                if matched is None:
+                if matched is None and not explicit_id_provided:
                     p_cands = [_norm_txt(cell(row, c_pid)), _norm_txt(cell(row, c_proj)), _norm_txt(cell(row, c_app))]
                     p_cands = [x for x in p_cands if x]
                     icode = _extract_item_code(cell(row, c_item))
